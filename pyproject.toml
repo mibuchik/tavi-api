@@ -3,13 +3,13 @@ requires = ["hatchling>=1.25.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "xall-api"
+name = "tavi-api"
 version = "0.4.1"
-description = "Headless local-first API Gateway for XaLL AI (XaLLbi NaM 73B MoA, XaLLbi IoN/CoM & XaLLmi LeM/HoM; OpenAI Chat, OpenAI Responses, Anthropic Messages / Claude Code, single-GPU fair queue, fail-closed virtual keys & quotas)"
+description = "Tavi API by Aperfold connects Thread 1, Dabl 1 and Fimno 1 to OpenAI Chat, Responses and Anthropic Messages clients."
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
-authors = [{ name = "XaLL AI" }]
+authors = [{ name = "Aperfold" }]
 requires-python = ">=3.12"
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -29,10 +29,10 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://xall-ai.vercel.app"
-Repository = "https://github.com/mibuchik/xall-api"
-Issues = "https://github.com/mibuchik/xall-api/issues"
-Models = "https://huggingface.co/Xall-AI"
+Homepage = "https://aperfold.vercel.app"
+Repository = "https://github.com/mibuchik/tavi-api"
+Issues = "https://github.com/mibuchik/tavi-api/issues"
+Models = "https://huggingface.co/Aperfold"
 
 [project.optional-dependencies]
 dev = [
@@ -42,10 +42,12 @@ dev = [
 ]
 
 [project.scripts]
-xall-api = "xall_api.cli:main"
+tavi-api = "tavi_api.cli:main"
+# Keep existing service files and scripts working during upgrades.
+xall-api = "tavi_api.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/xall_api"]
+packages = ["src/tavi_api"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

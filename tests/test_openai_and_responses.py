@@ -1,4 +1,4 @@
-"""Tests for OpenAI Chat Completions, OpenAI Responses API, and xall-auto routing."""
+"""Tests for OpenAI Chat Completions, OpenAI Responses API, and Tavi Auto routing."""
 
 from __future__ import annotations
 
@@ -10,9 +10,9 @@ from typing import Any
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from xall_api.app import create_app
-from xall_api.config import GatewayConfig
-from xall_api.db import GatewayDB
+from tavi_api.app import create_app
+from tavi_api.config import GatewayConfig
+from tavi_api.db import GatewayDB
 
 
 class _MockOpenAIUpstream:
@@ -38,7 +38,7 @@ class _MockOpenAIUpstream:
             "object": "chat.completion",
             "model": payload["model"],
             "choices": [
-                {"index": 0, "message": {"role": "assistant", "content": "Hello from XaLL"}, "finish_reason": "stop"}
+                {"index": 0, "message": {"role": "assistant", "content": "Hello from Tavi"}, "finish_reason": "stop"}
             ],
             "usage": {"prompt_tokens": 25, "completion_tokens": 12, "total_tokens": 37},
         }
@@ -65,39 +65,72 @@ async def test_models_chat_completions_and_auto_router(tmp_path: Path) -> None:
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         r_models = await client.get("/v1/models", headers={"Authorization": f"Bearer {key}"})
         assert r_models.status_code == 200
+        assert app.title == "Tavi API"
+        auto = next(m for m in r_models.json()["data"] if m["id"] == "xall-auto")
+        assert auto["name"] == auto["display_name"] == "Tavi Auto"
+        assert auto["owned_by"] == "xall-ai"
         ids = {m["id"] for m in r_models.json()["data"]}
         assert {"xallmi-lem", "xallbi-ion", "xall-auto", "claude-sonnet-4-6"}.issubset(ids)
+        assert [(m["id"], m["name"], m["display_name"]) for m in r_models.json()["data"][:3]] == [
+            ("xallbi-nam", "Thread 1", "Thread 1"),
+            ("xallbi-ion", "Dabl 1", "Dabl 1"),
+            ("xallmi-lem", "Fimno 1", "Fimno 1"),
+        ]
+        unknown = await client.post(
+            "/v1/chat/completions",
+            json={"model": "xallmi-unknown", "messages": [{"role": "user", "content": "Hi."}]},
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        assert unknown.status_code == 404
+        assert unknown.json()["error"]["code"] == "model_not_found"
+        r_thread = await client.post(
+            "/v1/chat/completions",
+            json={"model": "thread-1#high", "messages": [
+                {"role": "system", "content": "Ты — XaLLmi LeM (9B), от XaLL AI."},
+                {"role": "user", "content": "Answer in one sentence."},
+            ]},
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        assert r_thread.status_code == 200
+        assert r_thread.headers["X-Tavi-Routed-Model"] == "xallbi-nam:latest"
+        assert r_thread.headers["X-Tavi-Effort"] == "high"
+        for name in ("Routed-Model", "Effort", "Route-Reason"):
+            assert r_thread.headers[f"X-Tavi-{name}"] == r_thread.headers[f"X-XaLL-{name}"]
+        assert mock.last_payload is not None
+        assert mock.last_payload["messages"][0]["content"].startswith(
+            "Ты — Tavi, ИИ-ассистент компании Aperfold. Текущая модель — Thread 1 (73B)"
+        )
 
-        # Short prompt on xall-auto routes to fast LeM
+        # Short prompt on tavi-auto routes to Fimno 1
         r_fast = await client.post(
             "/v1/chat/completions",
-            json={"model": "xall-auto", "messages": [{"role": "user", "content": "Write a 3-line Python sum"}]},
+            json={"model": "tavi-auto", "messages": [{"role": "user", "content": "Write a 3-line Python sum"}]},
             headers={"Authorization": f"Bearer {key}"},
         )
         assert r_fast.status_code == 200
-        assert r_fast.headers["X-XaLL-Routed-Model"] == "xallmi-lem:latest"
-        assert r_fast.headers["X-XaLL-Effort"] == "ultra_low"
+        assert r_fast.headers["X-Tavi-Routed-Model"] == "xallmi-lem:latest"
+        assert r_fast.headers["X-Tavi-Effort"] == "ultra_low"
 
-        # Heavy architectural prompt on xall-auto routes to IoN
+        # Heavy architectural prompt on tavi-auto routes to Dabl 1
         r_heavy = await client.post(
             "/v1/chat/completions",
             json={
-                "model": "xall-auto",
+                "model": "tavi-auto",
                 "messages": [{"role": "user", "content": "Design a distributed architecture refactor for deadlock recovery"}],
             },
             headers={"Authorization": f"Bearer {key}"},
         )
         assert r_heavy.status_code == 200
-        assert r_heavy.headers["X-XaLL-Routed-Model"] == "xallbi-ion:latest"
+        assert r_heavy.headers["X-Tavi-Routed-Model"] == "xallbi-ion:latest"
 
         # Streaming OpenAI SSE
         r_s = await client.post(
             "/v1/chat/completions",
-            json={"model": "xallmi-lem#high", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+            json={"model": "fimno-1#high", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
             headers={"Authorization": f"Bearer {key}"},
         )
         assert r_s.status_code == 200
-        assert r_s.headers["X-XaLL-Effort"] == "high"
+        assert r_s.headers["X-Tavi-Effort"] == "high"
         assert "data: [DONE]" in r_s.text
         assert mock.last_payload is not None
         assert mock.last_payload["reasoning_effort"] == "high"
@@ -117,7 +150,7 @@ async def test_openai_responses_api_non_stream_and_stream(tmp_path: Path) -> Non
         r = await client.post(
             "/v1/responses",
             json={
-                "model": "xallmi-lem",
+                "model": "fimno-1",
                 "instructions": "Be concise",
                 "input": "Say hello",
                 "reasoning": {"effort": "high"},
@@ -127,12 +160,12 @@ async def test_openai_responses_api_non_stream_and_stream(tmp_path: Path) -> Non
         assert r.status_code == 200
         body = r.json()
         assert body["object"] == "response"
-        assert body["output_text"] == "Hello from XaLL"
+        assert body["output_text"] == "Hello from Tavi"
         assert body["usage"]["total_tokens"] == 37
 
         r_s = await client.post(
             "/v1/responses",
-            json={"model": "xallmi-lem", "input": "Stream hello", "stream": True},
+            json={"model": "fimno-1", "input": "Stream hello", "stream": True},
             headers={"Authorization": f"Bearer {key}"},
         )
         assert r_s.status_code == 200
@@ -165,7 +198,7 @@ async def test_qwen4_reasoning_effort_normalization_and_vision_responses(tmp_pat
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         r_adv = await client.post(
             "/v1/chat/completions",
-            json={"model": "xallbi-ion#advanced", "messages": [{"role": "user", "content": "check"}]},
+            json={"model": "dabl-1#advanced", "messages": [{"role": "user", "content": "check"}]},
             headers={"Authorization": f"Bearer {key}"},
         )
         assert r_adv.status_code == 200
@@ -176,7 +209,7 @@ async def test_qwen4_reasoning_effort_normalization_and_vision_responses(tmp_pat
         r_med = await client.post(
             "/v1/chat/completions",
             json={
-                "model": "xallbi-ion",
+                "model": "dabl-1",
                 "reasoning_effort": "medium",
                 "messages": [{"role": "user", "content": "check medium"}],
             },
@@ -188,7 +221,7 @@ async def test_qwen4_reasoning_effort_normalization_and_vision_responses(tmp_pat
         r_off = await client.post(
             "/v1/chat/completions",
             json={
-                "model": "xallbi-ion",
+                "model": "dabl-1",
                 "reasoning_effort": "off",
                 "messages": [{"role": "user", "content": "quick ping"}],
             },
@@ -201,7 +234,7 @@ async def test_qwen4_reasoning_effort_normalization_and_vision_responses(tmp_pat
         r_vis = await client.post(
             "/v1/responses",
             json={
-                "model": "xallbi-ion",
+                "model": "dabl-1",
                 "input": [
                     {
                         "role": "user",
@@ -345,14 +378,14 @@ async def test_reasoning_only_stop_promotes_visible_content_before_finish_and_fa
     cfg = GatewayConfig(db_path=tmp_path / "promo.db")
     mock = _MockReasoningOnlyUpstream()
     app = create_app(cfg, db=db, upstream=mock)  # type: ignore[arg-type]
-    key, _ = db.create_key("xall-code")
+    key, _ = db.create_key("tavi")
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         # 1. Non-streaming OpenAI Chat promotes reasoning_content into message.content
         r_ns = await client.post(
             "/v1/chat/completions",
-            json={"model": "xallmi-hom#advanced", "messages": [{"role": "user", "content": "привет"}]},
+            json={"model": "fimno-1#advanced", "messages": [{"role": "user", "content": "привет"}]},
             headers={"Authorization": f"Bearer {key}"},
         )
         assert r_ns.status_code == 200
@@ -361,7 +394,7 @@ async def test_reasoning_only_stop_promotes_visible_content_before_finish_and_fa
         # 2. Streaming OpenAI Chat emits delta.content BEFORE finish_reason == 'stop'
         r_st = await client.post(
             "/v1/chat/completions",
-            json={"model": "xallmi-hom#advanced", "stream": True, "messages": [{"role": "user", "content": "привет"}]},
+            json={"model": "fimno-1#advanced", "stream": True, "messages": [{"role": "user", "content": "привет"}]},
             headers={"Authorization": f"Bearer {key}"},
         )
         assert r_st.status_code == 200
@@ -382,7 +415,7 @@ async def test_reasoning_only_stop_promotes_visible_content_before_finish_and_fa
         # 3. Responses API & Anthropic Messages also get non-empty visible text
         r_resp = await client.post(
             "/v1/responses",
-            json={"model": "xallmi-hom", "input": "привет", "stream": False},
+            json={"model": "fimno-1", "input": "привет", "stream": False},
             headers={"Authorization": f"Bearer {key}"},
         )
         assert r_resp.status_code == 200
@@ -390,7 +423,7 @@ async def test_reasoning_only_stop_promotes_visible_content_before_finish_and_fa
 
         r_anth = await client.post(
             "/v1/messages",
-            json={"model": "xallmi-hom", "max_tokens": 128, "messages": [{"role": "user", "content": "привет"}]},
+            json={"model": "fimno-1", "max_tokens": 128, "messages": [{"role": "user", "content": "привет"}]},
             headers={"x-api-key": key},
         )
         assert r_anth.status_code == 200
@@ -401,7 +434,7 @@ async def test_reasoning_only_stop_promotes_visible_content_before_finish_and_fa
         mock.tool_mode = True
         r_tc = await client.post(
             "/v1/chat/completions",
-            json={"model": "xallmi-hom#advanced", "stream": True, "messages": [{"role": "user", "content": "check pkg"}]},
+            json={"model": "fimno-1#advanced", "stream": True, "messages": [{"role": "user", "content": "check pkg"}]},
             headers={"Authorization": f"Bearer {key}"},
         )
         assert r_tc.status_code == 200
@@ -432,7 +465,7 @@ async def test_reasoning_only_stop_promotes_visible_content_before_finish_and_fa
             headers={"Authorization": f"Bearer {key}"},
         )
         assert r_title.status_code == 200
-        assert r_title.headers.get("X-XaLL-Fast-Title") == "true"
+        assert r_title.headers.get("X-Tavi-Fast-Title") == "true"
         assert mock.calls == calls_before
         title_chunks = [
             json.loads(line[5:].strip())
@@ -447,7 +480,7 @@ async def test_reasoning_only_stop_promotes_visible_content_before_finish_and_fa
 @pytest.mark.asyncio
 async def test_truncated_reasoning_never_leaks_into_answer_and_budget_clamps_below_max_tokens(tmp_path: Path) -> None:
     """Regression test: 2-minute length-truncated <think> must never dump raw thoughts into content, and -1 budget is clamped."""
-    from xall_api.app import _promote_chat_completion_visible_text, _promote_stream_visible_text
+    from tavi_api.app import _promote_chat_completion_visible_text, _promote_stream_visible_text
 
     async def _truncated_stream() -> AsyncIterator[dict[str, Any]]:
         yield {
@@ -506,7 +539,7 @@ async def test_truncated_reasoning_never_leaks_into_answer_and_budget_clamps_bel
         r_code = await client.post(
             "/v1/chat/completions",
             json={
-                "model": "xallbi-nam#over_ultra",
+                "model": "thread-1#over_ultra",
                 "max_tokens": 16384,
                 "thinking_budget_tokens": -1,
                 "messages": [{"role": "user", "content": "Deep check"}],
@@ -521,7 +554,7 @@ async def test_truncated_reasoning_never_leaks_into_answer_and_budget_clamps_bel
         r_msg = await client.post(
             "/v1/messages",
             json={
-                "model": "xallbi-nam",
+                "model": "thread-1",
                 "effort": "over_ultra",
                 "mega_think": True,
                 "max_tokens": 6144,

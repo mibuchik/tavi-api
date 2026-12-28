@@ -1,4 +1,4 @@
-"""Security hardening regression tests for XaLL API Gateway."""
+"""Security hardening regression tests for Tavi API."""
 
 from __future__ import annotations
 
@@ -12,12 +12,12 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from xall_api.app import create_app
-from xall_api.cli import main as cli_main
-from xall_api.config import GatewayConfig
-from xall_api.db import GatewayDB
-from xall_api.queue_manager import QueueOverloadedError, SingleGPUQueue
-from xall_api.upstream import UpstreamClient, UpstreamError
+from tavi_api.app import create_app
+from tavi_api.cli import main as cli_main
+from tavi_api.config import GatewayConfig
+from tavi_api.db import GatewayDB
+from tavi_api.queue_manager import QueueOverloadedError, SingleGPUQueue
+from tavi_api.upstream import UpstreamClient, UpstreamError
 
 
 class _RecordingUpstream:
@@ -129,7 +129,7 @@ def test_models_and_count_tokens_enforce_rpm(tmp_path: Path) -> None:
             client.post(
                 "/v1/messages/count_tokens",
                 headers=headers,
-                json={"model": "xallmi-lem", "messages": [{"role": "user", "content": "hi"}]},
+                json={"model": "fimno-1", "messages": [{"role": "user", "content": "hi"}]},
             ).status_code
             == 200
         )
@@ -149,7 +149,7 @@ def test_oversized_request_body_rejected_with_413(tmp_path: Path) -> None:
         r = client.post(
             "/v1/chat/completions",
             headers={"Authorization": f"Bearer {key}"},
-            json={"model": "xallmi-lem", "messages": [{"role": "user", "content": big_msg}]},
+            json={"model": "fimno-1", "messages": [{"role": "user", "content": big_msg}]},
         )
         assert r.status_code == 413
     db.close()
@@ -167,7 +167,7 @@ def test_remote_media_url_blocked_by_default_and_data_uri_allowed(tmp_path: Path
             "/v1/chat/completions",
             headers=headers,
             json={
-                "model": "xallmi-lem",
+                "model": "fimno-1",
                 "messages": [
                     {
                         "role": "user",
@@ -184,7 +184,7 @@ def test_remote_media_url_blocked_by_default_and_data_uri_allowed(tmp_path: Path
             "/v1/responses",
             headers=headers,
             json={
-                "model": "xallmi-lem",
+                "model": "fimno-1",
                 "input": [
                     {
                         "role": "user",
@@ -199,7 +199,7 @@ def test_remote_media_url_blocked_by_default_and_data_uri_allowed(tmp_path: Path
             "/v1/chat/completions",
             headers=headers,
             json={
-                "model": "xallmi-lem",
+                "model": "fimno-1",
                 "messages": [
                     {
                         "role": "user",
@@ -232,8 +232,9 @@ def test_client_priority_override_is_ignored(tmp_path: Path) -> None:
             "/v1/chat/completions",
             headers={"Authorization": f"Bearer {key}"},
             json={
-                "model": "xallmi-lem",
+                "model": "fimno-1",
                 "xall_priority": 0,
+                "tavi_priority": 0,
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
@@ -258,7 +259,7 @@ async def test_interrupted_sse_stream_records_partial_usage_and_closes_upstream(
             "/v1/chat/completions",
             headers={"Authorization": f"Bearer {key}"},
             json={
-                "model": "xallmi-lem",
+                "model": "fimno-1",
                 "stream": True,
                 "messages": [{"role": "user", "content": "stream test"}],
             },
@@ -297,12 +298,12 @@ async def test_upstream_errors_are_redacted_and_redirects_disabled(tmp_path: Pat
 def test_rotate_key_revokes_previous_personal_key_and_enforces_0600(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg_dir = tmp_path / "cfg"
     data_dir = tmp_path / "data"
-    monkeypatch.setenv("XALL_API_CONFIG_DIR", str(cfg_dir))
-    monkeypatch.setenv("XALL_API_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("TAVI_API_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("TAVI_API_DATA_DIR", str(data_dir))
 
     assert cli_main(["init"]) == 0
     key_file = cfg_dir / "personal.key"
-    db_file = data_dir / "xall_api.db"
+    db_file = data_dir / "tavi_api.db"
     first_key = key_file.read_text(encoding="utf-8").strip()
     assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
     assert stat.S_IMODE(db_file.stat().st_mode) == 0o600
@@ -321,7 +322,7 @@ def test_rotate_key_revokes_previous_personal_key_and_enforces_0600(tmp_path: Pa
 
 
 def test_atomic_quota_reservation_blocks_concurrent_overrun(tmp_path: Path) -> None:
-    from xall_api.auth import KeyAuthenticator, RateLimitError
+    from tavi_api.auth import KeyAuthenticator, RateLimitError
 
     db = GatewayDB(tmp_path / "quota_res.db")
     auth = KeyAuthenticator(db)
@@ -344,14 +345,14 @@ def test_env_export_supports_powershell_and_cmd(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setenv("XALL_API_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("XALL_API_DATA_DIR", str(tmp_path / "data"))
-    assert cli_main(["env", "openai", "--key", "xall_sk_test", "--shell", "powershell"]) == 0
+    monkeypatch.setenv("TAVI_API_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("TAVI_API_DATA_DIR", str(tmp_path / "data"))
+    assert cli_main(["env", "openai", "--key", "tavi_sk_test", "--shell", "powershell"]) == 0
     ps_out = capsys.readouterr().out
     assert "$env:OPENAI_BASE_URL = 'http://127.0.0.1:8787/v1'" in ps_out
-    assert "$env:OPENAI_API_KEY = 'xall_sk_test'" in ps_out
+    assert "$env:OPENAI_API_KEY = 'tavi_sk_test'" in ps_out
 
-    assert cli_main(["env", "claude-code", "--key", "xall_sk_test", "--shell", "cmd"]) == 0
+    assert cli_main(["env", "claude-code", "--key", "tavi_sk_test", "--shell", "cmd"]) == 0
     cmd_out = capsys.readouterr().out
     assert 'set "ANTHROPIC_BASE_URL=http://127.0.0.1:8787"' in cmd_out
-    assert 'set "ANTHROPIC_API_KEY=xall_sk_test"' in cmd_out
+    assert 'set "ANTHROPIC_API_KEY=tavi_sk_test"' in cmd_out

@@ -10,10 +10,10 @@ from typing import Any
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from xall_api.app import create_app
-from xall_api.config import GatewayConfig
-from xall_api.db import GatewayDB
-from xall_api.translators.anthropic import strip_claude_code_billing_headers
+from tavi_api.app import create_app
+from tavi_api.config import GatewayConfig
+from tavi_api.db import GatewayDB
+from tavi_api.translators.anthropic import strip_claude_code_billing_headers
 
 
 class _MockClaudeUpstream:
@@ -130,7 +130,7 @@ async def test_claude_code_non_stream_tools_thinking_and_count_tokens(tmp_path: 
         # 2. /v1/messages must strip billing header, translate tool_result -> role:tool, return thinking+text+tool_use
         r = await client.post("/v1/messages", json=body, headers={"x-api-key": key})
         assert r.status_code == 200
-        assert r.headers["X-XaLL-Routed-Model"] == "xallmi-lem:latest"
+        assert r.headers["X-Tavi-Routed-Model"] == "xallmi-lem:latest"
         data = r.json()
         assert data["type"] == "message"
         assert data["stop_reason"] == "tool_use"
@@ -197,7 +197,7 @@ async def test_claude_code_sse_streaming_thinking_text_and_tool_use(tmp_path: Pa
             headers={"x-api-key": key},
         )
         assert r.status_code == 200
-        assert r.headers["X-XaLL-Routed-Model"] == "xallbi-ion:latest"
+        assert r.headers["X-Tavi-Routed-Model"] == "xallbi-ion:latest"
         events: list[tuple[str, dict[str, Any]]] = []
         cur_ev = ""
         for line in r.text.splitlines():
@@ -251,8 +251,8 @@ async def test_claude_code_inline_think_tag_stream_split(tmp_path: Path) -> None
             headers={"Authorization": f"Bearer {key}"},
         )
         assert r.status_code == 200
-        assert r.headers["X-XaLL-Routed-Model"] == "xallmi-lem:latest"
-        assert r.headers["X-XaLL-Effort"] == "ultra_low"
+        assert r.headers["X-Tavi-Routed-Model"] == "xallmi-lem:latest"
+        assert r.headers["X-Tavi-Effort"] == "ultra_low"
         thinking_txt = ""
         answer_txt = ""
         for line in r.text.splitlines():
@@ -270,8 +270,8 @@ async def test_claude_code_inline_think_tag_stream_split(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_ion_ultra_low_disables_thinking_natively(tmp_path: Path) -> None:
-    """IoN (Qwen4-35B-A3B) on ultra_low must disable thinking natively via reasoning_effort=none & enable_thinking=False."""
+async def test_dabl_ultra_low_disables_thinking_natively(tmp_path: Path) -> None:
+    """Dabl 1 on ultra_low must disable thinking natively via reasoning_effort=none & enable_thinking=False."""
     db = GatewayDB(tmp_path / "ion_ultralow.db")
     cfg = GatewayConfig(db_path=tmp_path / "ion_ultralow.db")
     mock = _MockClaudeUpstream()
@@ -294,7 +294,7 @@ async def test_ion_ultra_low_disables_thinking_natively(tmp_path: Path) -> None:
         r = await client.post(
             "/v1/messages",
             json={
-                "model": "xallbi-ion",
+                "model": "dabl-1",
                 "effort": "ultra_low",
                 "max_tokens": 256,
                 "messages": [{"role": "user", "content": "Привет"}],
@@ -302,8 +302,8 @@ async def test_ion_ultra_low_disables_thinking_natively(tmp_path: Path) -> None:
             headers={"x-api-key": key},
         )
         assert r.status_code == 200
-        assert r.headers["X-XaLL-Routed-Model"] == "xallbi-ion:latest"
-        assert r.headers["X-XaLL-Effort"] == "ultra_low"
+        assert r.headers["X-Tavi-Routed-Model"] == "xallbi-ion:latest"
+        assert r.headers["X-Tavi-Effort"] == "ultra_low"
 
     assert mock.last_payload is not None
     assert mock.last_payload["reasoning_effort"] == "none"

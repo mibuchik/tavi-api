@@ -1,4 +1,4 @@
-name: Publish to PyPI (OIDC Trusted Publishing)
+name: Publish Tavi API to PyPI (OIDC Trusted Publishing)
 
 on:
   workflow_dispatch:
@@ -34,7 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/xall-api
+      url: https://pypi.org/p/tavi-api
     permissions:
       id-token: write
     steps:

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-KEY_PREFIX = "xall_sk_"
+KEY_PREFIX = "tavi_sk_"
 
 
 @dataclass(slots=True)
@@ -158,7 +158,7 @@ class GatewayDB:
         return raw_key, self._row_to_key(row)
 
     def verify_key(self, raw_key: str) -> KeyRecord | None:
-        if not raw_key or not raw_key.startswith(KEY_PREFIX):
+        if not raw_key or not raw_key.startswith((KEY_PREFIX, "xall_sk_")):
             return None
         candidate_hash = hash_api_key(raw_key)
         with self._lock:

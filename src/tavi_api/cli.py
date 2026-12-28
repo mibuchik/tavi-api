@@ -1,4 +1,4 @@
-"""Headless CLI for XaLL API Gateway (`xall-api init|serve|launch|route|keys|stats|logs|env|doctor`)."""
+"""Headless CLI for Tavi API (`tavi-api init|serve|launch|route|keys|stats|logs|env|doctor`)."""
 
 from __future__ import annotations
 
@@ -16,12 +16,13 @@ from typing import Any
 import httpx
 import uvicorn
 
-from xall_api import __version__
-from xall_api.app import create_app
-from xall_api.config import GatewayConfig, load_config
-from xall_api.db import GatewayDB
-from xall_api.router import resolve_route
-from xall_api.upstream import is_valid_fallback_url
+from tavi_api import __version__
+from tavi_api.app import create_app
+from tavi_api.config import GatewayConfig, load_config
+from tavi_api.db import GatewayDB
+from tavi_api.models import CATALOG_NAMES, catalog_model_id, is_supported_model
+from tavi_api.router import UnknownModelError, resolve_route
+from tavi_api.upstream import has_active_fallback
 
 
 def _write_secure_file(path: Path, content: str) -> None:
@@ -58,13 +59,11 @@ def _cmd_init(cfg: GatewayConfig, args: argparse.Namespace) -> int:
             "host": cfg.host,
             "port": cfg.port,
             "upstream_url": cfg.upstream_url,
-            "ion_upstream_url": cfg.ion_upstream_url,
+            "secondary_upstream_url": cfg.secondary_upstream_url,
             "ollama_url": cfg.ollama_url,
-            "lem_model": cfg.lem_model,
-            "hom_model": cfg.hom_model,
-            "ion_model": cfg.ion_model,
-            "com_model": cfg.com_model,
-            "auto_prefer_compact": cfg.auto_prefer_compact,
+            "fimno_model": cfg.fimno_model,
+            "dabl_model": cfg.dabl_model,
+            "thread_model": cfg.thread_model,
             "max_concurrent": cfg.max_concurrent,
             "max_queue": cfg.max_queue,
             "queue_timeout_s": cfg.queue_timeout_s,
@@ -115,8 +114,8 @@ def _cmd_serve(cfg: GatewayConfig, args: argparse.Namespace) -> int:
 
     if cfg.host not in {"127.0.0.1", "localhost", "::1"}:
         print(
-            f"[xall-api] SECURITY WARNING: Binding to non-loopback host '{cfg.host}'. "
-            "Ensure TLS termination, firewall rules, and XALL_API_ALLOWED_HOSTS are configured.",
+            f"[Tavi API] SECURITY WARNING: Binding to non-loopback host '{cfg.host}'. "
+            "Ensure TLS termination, firewall rules, and TAVI_API_ALLOWED_HOSTS are configured.",
             file=sys.stderr,
         )
 
@@ -128,8 +127,8 @@ def _cmd_serve(cfg: GatewayConfig, args: argparse.Namespace) -> int:
         db.close()
     if not active:
         print(
-            "[xall-api] WARNING: No active API keys exist yet. All requests will be rejected (401) "
-            "until you run `xall-api init` or `xall-api keys create <name>`.",
+            "[Tavi API] WARNING: No active API keys exist yet. All requests will be rejected (401) "
+            "until you run `tavi-api init` or `tavi-api keys create <name>`.",
             file=sys.stderr,
         )
 
@@ -189,7 +188,7 @@ def _cmd_keys(cfg: GatewayConfig, args: argparse.Namespace) -> int:
                 )
             else:
                 if not keys:
-                    print("No API keys found. Run `xall-api init` or `xall-api keys create <name>`.")
+                    print("No API keys found. Run `tavi-api init` or `tavi-api keys create <name>`.")
                     return 0
                 print(f"{'ID':<4} {'STATUS':<8} {'NAME':<20} {'PREFIX':<20} {'RPM':<6} {'DAILY_TOK':<12} {'PRIO'}")
                 for k in keys:
@@ -250,7 +249,7 @@ def _read_personal_key(cfg: GatewayConfig, override: str | None) -> str:
     p = cfg.personal_key_path()
     if p.exists():
         return p.read_text(encoding="utf-8").strip()
-    return "<YOUR_XALL_API_KEY>"
+    return "<YOUR_TAVI_API_KEY>"
 
 
 def _format_env_line(name: str, value: str, shell: str) -> str:
@@ -282,14 +281,15 @@ def _build_env_pairs(
             ("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1"),
             ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "16384"),
         ]
-    if target in {"opencode", "xall-code"}:
+    if target in {"opencode", "tavi", "tavi-code", "xall-code"}:
+        prefix = "XALL" if target == "xall-code" else "TAVI"
         return [
             ("OPENAI_BASE_URL", f"{base}/v1"),
             ("OPENAI_API_KEY", key),
             ("ANTHROPIC_BASE_URL", base),
             ("ANTHROPIC_API_KEY", key),
-            ("XALL_API_URL", base),
-            ("XALL_API_KEY", key),
+            (f"{prefix}_API_URL", base),
+            (f"{prefix}_API_KEY", key),
         ]
     if target == "aider":
         return [
@@ -321,11 +321,45 @@ def _cmd_env(cfg: GatewayConfig, args: argparse.Namespace) -> int:
 
 _LAUNCH_CANDIDATES: dict[str, tuple[str, ...]] = {
     "claude": ("claude",),
-    "opencode": ("opencode", "xall"),
-    "xall-code": ("xall", "xall-code"),
+    "opencode": ("opencode", "tavi", "xall"),
+    "tavi": ("tavi", "xall", "xall-code"),
     "aider": ("aider",),
     "codex": ("codex",),
 }
+
+
+def _code_launch_config(cfg: GatewayConfig, model: str, *, legacy: bool) -> tuple[str, str]:
+    """Set the selected model only for this Tavi Code process, leaving user files untouched."""
+    provider_id = "xall-api" if legacy else "tavi-api"
+    config_var = "XALL_CONFIG_CONTENT" if legacy else "TAVI_CONFIG_CONTENT"
+    raw, sep, effort = model.removeprefix("tavi-api/").removeprefix("xall-api/").partition("#")
+    mid = catalog_model_id(raw) or raw.strip()
+    if not mid or not is_supported_model(mid):
+        raise UnknownModelError("Unknown local model. Choose Thread 1, Dabl 1, Fimno 1 or tavi-auto.")
+    selected = f"{provider_id}/{mid}{sep}{effort}"
+    try:
+        content = json.loads(os.environ.get(config_var, os.getenv("XALL_CONFIG_CONTENT")) or "{}")
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{config_var} must contain a JSON object.") from exc
+    try:
+        provider = content.setdefault("providers", {}).setdefault(provider_id, {})
+        settings = provider.setdefault("settings", {})
+        models = provider.setdefault("models", {})
+    except AttributeError as exc:
+        raise ValueError(f"{config_var} and provider settings must be JSON objects.") from exc
+    if not all(isinstance(entry, dict) for entry in (settings, models)):
+        raise ValueError(f"Invalid {provider_id} provider in {config_var}.")
+    provider["name"] = "Tavi API"
+    provider["package"] = "@ai-sdk/openai-compatible" if legacy else "@aperfold/ai/providers/openai-compatible"
+    settings.update({
+        "baseURL": f"http://{cfg.host}:{cfg.port}/v1",
+        "apiKey": "{env:XALL_API_KEY}" if legacy else "{env:TAVI_API_KEY}",
+    })
+    for model_id, name in CATALOG_NAMES.items():
+        models.setdefault(model_id, {"name": name})
+    models.setdefault(mid, {"name": mid})
+    content["model"] = selected
+    return selected, json.dumps(content, ensure_ascii=False)
 
 
 def build_launch_spec(
@@ -337,7 +371,9 @@ def build_launch_spec(
     extra_args: list[str] | None = None,
     executable: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
-    """Build executable argv + environment overrides for `xall-api launch <target>`."""
+    """Build executable argv + environment overrides for `tavi-api launch <target>`."""
+    if target in {"xall-code", "tavi-code"}:
+        target = "tavi"
     candidates = _LAUNCH_CANDIDATES.get(target)
     if not candidates:
         raise ValueError(f"Unsupported launch target: {target}")
@@ -351,7 +387,7 @@ def build_launch_spec(
                 break
     if not resolved_bin:
         raise FileNotFoundError(
-            f"Could not find executable for '{target}' in PATH (tried: {', '.join(candidates)})."
+            f"Could not find the executable for '{target}' in PATH."
         )
 
     cleaned_extra = list(extra_args or [])
@@ -359,13 +395,24 @@ def build_launch_spec(
         cleaned_extra = cleaned_extra[1:]
 
     argv = [resolved_bin]
-    if target == "aider" and not any(a in {"--model", "-m"} or a.startswith("--model=") for a in cleaned_extra):
-        argv.extend(["--model", f"openai/{model or 'xall-auto'}"])
-    elif target == "codex" and model and not any(a in {"--model", "-m"} or a.startswith("--model=") for a in cleaned_extra):
+    legacy = target in {"tavi", "opencode"} and Path(resolved_bin).stem.lower() in {"xall", "xall-code"}
+    env_target = "xall-code" if legacy else target
+    env_overrides = dict(_build_env_pairs(cfg, env_target, key=key, model=model))
+    has_model = any(a in {"--model", "-m"} or a.startswith(("--model=", "-m=")) for a in cleaned_extra)
+    if target == "aider" and not has_model:
+        argv.extend(["--model", f"openai/{model or 'tavi-auto'}"])
+    elif target == "codex" and model and not has_model:
         argv.extend(["--model", model])
+    elif target == "tavi" and model and not has_model:
+        if any(a == "--server" or a.startswith("--server=") for a in cleaned_extra):
+            raise ValueError("Tavi Code cannot apply a local model override with --server.")
+        config_var = "XALL_CONFIG_CONTENT" if legacy else "TAVI_CONFIG_CONTENT"
+        selected, env_overrides[config_var] = _code_launch_config(cfg, model, legacy=legacy)
+        if cleaned_extra and cleaned_extra[0] in {"run", "mini"}:
+            argv.extend([cleaned_extra.pop(0), "--model", selected])
+        if "--standalone" not in cleaned_extra:
+            argv.append("--standalone")
     argv.extend(cleaned_extra)
-
-    env_overrides = dict(_build_env_pairs(cfg, target, key=key, model=model))
     return argv, env_overrides
 
 
@@ -380,11 +427,11 @@ def _is_gateway_healthy(cfg: GatewayConfig, timeout: float = 1.5) -> bool:
 
 def _cmd_launch(cfg: GatewayConfig, args: argparse.Namespace) -> int:
     # Auto-initialize personal key when running locally without an explicit --key
-    if not args.key and not cfg.personal_key_path().exists():
+    if not args.dry_run and not args.key and not cfg.personal_key_path().exists():
         init_ns = argparse.Namespace(force=False, rotate_key=False)
         _cmd_init(cfg, init_ns)
 
-    key = _read_personal_key(cfg, args.key)
+    key = "<redacted>" if args.dry_run else _read_personal_key(cfg, args.key)
     try:
         argv, env_overrides = build_launch_spec(
             cfg,
@@ -394,12 +441,12 @@ def _cmd_launch(cfg: GatewayConfig, args: argparse.Namespace) -> int:
             extra_args=args.extra_args,
         )
     except (FileNotFoundError, ValueError) as exc:
-        print(f"[xall-api] {exc}", file=sys.stderr)
+        print(f"[Tavi API] {exc}", file=sys.stderr)
         return 1
 
     if args.dry_run:
         redacted_env = {
-            k: ("<redacted>" if "KEY" in k else v)
+            k: ("<redacted>" if "KEY" in k or k.endswith("_CONFIG_CONTENT") else v)
             for k, v in env_overrides.items()
         }
         print(
@@ -420,16 +467,16 @@ def _cmd_launch(cfg: GatewayConfig, args: argparse.Namespace) -> int:
     if not _is_gateway_healthy(cfg):
         if args.no_auto_serve or cfg.host not in {"127.0.0.1", "localhost", "::1"}:
             print(
-                f"[xall-api] Gateway not reachable at http://{cfg.host}:{cfg.port}. "
-                "Start it with `xall-api serve` or omit --no-auto-serve.",
+                f"[Tavi API] Gateway not reachable at http://{cfg.host}:{cfg.port}. "
+                "Start it with `tavi-api serve` or omit --no-auto-serve.",
                 file=sys.stderr,
             )
             return 1
-        serve_cmd = [sys.executable, "-m", "xall_api.cli"]
+        serve_cmd = [sys.executable, "-m", "tavi_api.cli"]
         if args.config:
             serve_cmd.extend(["--config", str(args.config)])
         serve_cmd.extend(["serve", "--host", cfg.host, "--port", str(cfg.port), "--log-level", "warning"])
-        print(f"[xall-api] Starting local gateway on http://{cfg.host}:{cfg.port}...", file=sys.stderr)
+        print(f"[Tavi API] Starting local gateway on http://{cfg.host}:{cfg.port}...", file=sys.stderr)
         managed_server = subprocess.Popen(serve_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         ready = False
         for _ in range(50):
@@ -441,7 +488,7 @@ def _cmd_launch(cfg: GatewayConfig, args: argparse.Namespace) -> int:
             time.sleep(0.1)
         if not ready:
             managed_server.terminate()
-            print("[xall-api] Failed to start local gateway in time.", file=sys.stderr)
+            print("[Tavi API] Failed to start local gateway in time.", file=sys.stderr)
             return 1
 
     child_env = {**os.environ, **env_overrides}
@@ -473,16 +520,14 @@ def _cmd_route(cfg: GatewayConfig, args: argparse.Namespace) -> int:
         json.dumps(
             {
                 "requested_model": decision.requested_model,
+                "display_name": decision.display_name,
                 "upstream_model": decision.upstream_model,
                 "effort": decision.effort,
                 "reasoning_effort": decision.reasoning_effort,
                 "thinking_budget": decision.thinking_budget,
                 "mega_think": decision.mega_think,
                 "reason": decision.reason,
-                "auto_prefer_compact": cfg.auto_prefer_compact,
-                "fallback_configured": bool(
-                    cfg.fallback_url and cfg.fallback_model and is_valid_fallback_url(cfg.fallback_url)
-                ),
+                "fallback_configured": has_active_fallback(cfg),
             },
             indent=2,
             ensure_ascii=False,
@@ -531,9 +576,9 @@ def _cmd_doctor(cfg: GatewayConfig, _args: argparse.Namespace) -> int:
 
         try:
             r_up = client.get(f"{cfg.upstream_url}/health")
-            report["upstream_xall_turbo_reachable"] = r_up.status_code < 500
+            report["upstream_reachable"] = r_up.status_code < 500
         except httpx.HTTPError as exc:
-            report["upstream_xall_turbo_reachable"] = False
+            report["upstream_reachable"] = False
             report["upstream_error"] = str(exc)
 
     print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -541,7 +586,10 @@ def _cmd_doctor(cfg: GatewayConfig, _args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="xall-api", description="Headless XaLL API Gateway CLI")
+    p = argparse.ArgumentParser(
+        prog="tavi-api",
+        description="Tavi API CLI by Aperfold. Local models include Thread 1, Dabl 1 and Fimno 1.",
+    )
     p.add_argument("--config", type=Path, default=None, help="Optional config.json path")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -549,13 +597,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--force", action="store_true", help="Overwrite existing config.json")
     p_init.add_argument("--rotate-key", action="store_true", help="Create a fresh personal-local key")
 
-    p_serve = sub.add_parser("serve", help="Run the headless XaLL API server")
+    p_serve = sub.add_parser("serve", help="Run the headless Tavi API server")
     p_serve.add_argument("--host", default=None, help="Bind host (default: 127.0.0.1)")
     p_serve.add_argument("--port", type=int, default=None, help="Bind port (default: 8787)")
-    p_serve.add_argument("--upstream", default=None, help="Upstream xall-turbo URL")
+    p_serve.add_argument("--upstream", default=None, help="Upstream llama-server URL")
     p_serve.add_argument("--log-level", default="info", choices=["debug", "info", "warning", "error"])
 
-    p_keys = sub.add_parser("keys", help="Manage virtual API keys (xall_sk_...)")
+    p_keys = sub.add_parser("keys", help="Manage virtual API keys (tavi_sk_...)")
     ksub = p_keys.add_subparsers(dest="keys_action", required=True)
 
     p_kc = ksub.add_parser("create", help="Create a new API key")
@@ -580,29 +628,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_logs.add_argument("--json", action="store_true")
 
     p_env = sub.add_parser("env", help="Print ready-to-eval environment exports (POSIX, PowerShell, CMD)")
-    p_env.add_argument("target", choices=["claude-code", "openai", "opencode", "xall-code", "aider", "codex"])
+    p_env.add_argument(
+        "target", metavar="{claude-code,openai,opencode,tavi,aider,codex}",
+        choices=["claude-code", "openai", "opencode", "tavi", "tavi-code", "xall-code", "aider", "codex"],
+    )
     p_env.add_argument("--key", default=None, help="Override API key value")
-    p_env.add_argument("--model", default=None, help="Override default model (e.g. xallmi-lem, xallbi-ion, xall-auto)")
+    p_env.add_argument("--model", default=None, help="Override model (thread-1, dabl-1, fimno-1, tavi-auto)")
     p_env.add_argument("--shell", default="auto", choices=["auto", "posix", "powershell", "cmd"], help="Shell syntax")
 
     p_launch = sub.add_parser(
         "launch",
-        help="Zero-config launch of Claude Code, OpenCode, XaLL Code, Aider, or Codex wired to local XaLL API",
+        help="Zero-config launch of Claude Code, OpenCode, Tavi Code, Aider, or Codex wired to local Tavi API",
     )
-    p_launch.add_argument("target", choices=["claude", "opencode", "xall-code", "aider", "codex"])
-    p_launch.add_argument("--model", default=None, help="Default model alias (e.g. xall-auto, xallmi-hom, xallbi-ion)")
+    p_launch.add_argument(
+        "target", metavar="{claude,opencode,tavi,aider,codex}",
+        choices=[*_LAUNCH_CANDIDATES, "tavi-code", "xall-code"],
+    )
+    p_launch.add_argument("--model", default=None, help="Model alias (thread-1, dabl-1, fimno-1, tavi-auto)")
     p_launch.add_argument("--key", default=None, help="Override API key value")
     p_launch.add_argument("--no-auto-serve", action="store_true", help="Fail instead of auto-starting local gateway")
     p_launch.add_argument("--dry-run", action="store_true", help="Print resolved command & redacted env without launching")
 
-    p_route = sub.add_parser("route", help="Explain which local model and effort xall-auto selects for a prompt")
+    p_route = sub.add_parser("route", help="Explain which local model and effort tavi-auto selects for a prompt")
     p_route.add_argument("prompt", nargs="?", default="", help="Prompt text to classify")
-    p_route.add_argument("--model", default="xall-auto", help="Model alias to evaluate (default: xall-auto)")
+    p_route.add_argument("--model", default="tavi-auto", help="Model alias to evaluate (default: tavi-auto)")
     p_route.add_argument("--effort", default=None, help="Explicit effort override")
     p_route.add_argument("--mega-think", action="store_true", help="Simulate mega_think=true")
     p_route.add_argument("--tools", action="store_true", help="Simulate tool-calling request")
 
-    sub.add_parser("doctor", help="Verify gateway health, fail-closed auth, keys, and xall-turbo upstream")
+    sub.add_parser("doctor", help="Verify gateway health, fail-closed auth, keys, and llama-server upstream")
     return p
 
 
@@ -629,7 +683,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "launch":
         return _cmd_launch(cfg, args)
     if args.cmd == "route":
-        return _cmd_route(cfg, args)
+        try:
+            return _cmd_route(cfg, args)
+        except UnknownModelError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
     if args.cmd == "keys":
         return _cmd_keys(cfg, args)
     if args.cmd == "stats":

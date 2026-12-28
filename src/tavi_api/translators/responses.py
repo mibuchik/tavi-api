@@ -8,8 +8,8 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
-from xall_api.router import RouteDecision, clamp_thinking_budget
-from xall_api.upstream import estimate_text_tokens
+from tavi_api.router import RouteDecision, clamp_thinking_budget
+from tavi_api.upstream import estimate_text_tokens
 
 
 def is_safe_media_url(url: str, *, allow_remote: bool = False) -> bool:

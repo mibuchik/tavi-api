@@ -9,9 +9,9 @@ from typing import Any
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from xall_api.app import create_app
-from xall_api.config import GatewayConfig
-from xall_api.db import GatewayDB
+from tavi_api.app import create_app
+from tavi_api.config import GatewayConfig
+from tavi_api.db import GatewayDB
 
 
 class _StubUpstream:
@@ -66,12 +66,12 @@ async def test_fail_closed_auth_and_headless_mode(tmp_path: Path) -> None:
         assert r_m.status_code == 401
         assert "error" in r_m.json()
 
-        r_anth = await client.post("/v1/messages", json={"model": "xallmi-lem", "messages": []})
+        r_anth = await client.post("/v1/messages", json={"model": "fimno-1", "messages": []})
         assert r_anth.status_code == 401
         assert r_anth.json()["type"] == "error"
         assert r_anth.json()["error"]["type"] == "authentication_error"
 
-        r_ct = await client.post("/v1/messages/count_tokens", json={"model": "xallmi-lem", "messages": []})
+        r_ct = await client.post("/v1/messages/count_tokens", json={"model": "fimno-1", "messages": []})
         assert r_ct.status_code == 401
 
         # Create key and verify raw secret is NOT stored in SQLite
@@ -100,7 +100,7 @@ async def test_rpm_and_daily_token_quotas(tmp_path: Path) -> None:
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        body = {"model": "xallmi-lem", "messages": [{"role": "user", "content": "hi"}]}
+        body = {"model": "fimno-1", "messages": [{"role": "user", "content": "hi"}]}
         assert (await client.post("/v1/chat/completions", json=body, headers={"Authorization": f"Bearer {rpm_key}"})).status_code == 200
         assert (await client.post("/v1/chat/completions", json=body, headers={"Authorization": f"Bearer {rpm_key}"})).status_code == 200
         r3 = await client.post("/v1/chat/completions", json=body, headers={"Authorization": f"Bearer {rpm_key}"})

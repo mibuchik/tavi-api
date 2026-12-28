@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from xall_api.queue_manager import QueueOverloadedError, SingleGPUQueue
+from tavi_api.queue_manager import QueueOverloadedError, SingleGPUQueue
 
 
 @pytest.mark.asyncio

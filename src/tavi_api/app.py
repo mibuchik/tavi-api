@@ -15,32 +15,34 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from xall_api import __version__
-from xall_api.auth import AuthError, KeyAuthenticator, QuotaReservation, RateLimitError
-from xall_api.config import GatewayConfig, load_config
-from xall_api.db import GatewayDB
-from xall_api.queue_manager import QueueOverloadedError, SingleGPUQueue
-from xall_api.router import (
+from tavi_api import __version__
+from tavi_api.auth import AuthError, KeyAuthenticator, QuotaReservation, RateLimitError
+from tavi_api.config import GatewayConfig, load_config
+from tavi_api.db import GatewayDB
+from tavi_api.models import DABL_ID, FIMNO_ID, PUBLIC_MODELS, THREAD_ID, local_model_id
+from tavi_api.queue_manager import QueueOverloadedError, SingleGPUQueue
+from tavi_api.router import (
     RouteDecision,
+    UnknownModelError,
     build_model_catalog,
     clamp_thinking_budget,
     normalize_upstream_reasoning_effort,
     resolve_route,
 )
-from xall_api.translators.anthropic import (
+from tavi_api.translators.anthropic import (
     anthropic_to_openai_request,
     flatten_anthropic_request_for_counting,
     openai_to_anthropic_response,
     stream_openai_to_anthropic,
 )
-from xall_api.translators.responses import (
+from tavi_api.translators.responses import (
     chat_to_responses_object,
     is_safe_media_url,
     responses_to_chat_request,
     stream_chat_to_responses,
 )
-from xall_api.upstream import UpstreamClient, UpstreamError, estimate_text_tokens
-from xall_api.vault import KnowledgeVault
+from tavi_api.upstream import UpstreamClient, UpstreamError, estimate_text_tokens
+from tavi_api.vault import KnowledgeVault
 
 
 class RequestValidationError(Exception):
@@ -69,17 +71,25 @@ def _error_response(
     return JSONResponse(status_code=status_code, content=body, headers=headers)
 
 
-def _route_headers(route: RouteDecision, fallback_info: dict[str, Any] | None = None) -> dict[str, str]:
+def _route_headers(
+    route: RouteDecision,
+    fallback_info: dict[str, Any] | None = None,
+    *,
+    fast_title: bool = False,
+) -> dict[str, str]:
     used_fb = bool(fallback_info and fallback_info.get("used"))
     routed_model = str(fallback_info["model"]) if used_fb and fallback_info and fallback_info.get("model") else route.upstream_model
     headers = {
-        "X-XaLL-Routed-Model": routed_model,
-        "X-XaLL-Effort": route.effort,
-        "X-XaLL-Route-Reason": f"fallback:{route.reason}" if used_fb else route.reason,
+        "Routed-Model": routed_model,
+        "Effort": route.effort,
+        "Route-Reason": f"fallback:{route.reason}" if used_fb else route.reason,
     }
     if used_fb:
-        headers["X-XaLL-Fallback"] = "true"
-    return headers
+        headers["Fallback"] = "true"
+    if fast_title:
+        headers["Fast-Title"] = "true"
+    # Older clients still consume the original routing headers.
+    return {prefix + name: value for prefix in ("X-Tavi-", "X-XaLL-") for name, value in headers.items()}
 
 
 _BUDGET_MARKERS = (
@@ -207,7 +217,7 @@ async def _promote_stream_visible_text(
                                 emitted_promotion.add(idx)
                                 saw_visible_content[idx] = True
                                 yield {
-                                    "id": chunk.get("id") or last_meta.get("id") or "chatcmpl-xall",
+                                    "id": chunk.get("id") or last_meta.get("id") or "chatcmpl-tavi",
                                     "object": chunk.get("object") or last_meta.get("object") or "chat.completion.chunk",
                                     "created": chunk.get("created") or last_meta.get("created") or int(time.time()),
                                     "model": chunk.get("model") or last_meta.get("model") or "",
@@ -235,7 +245,7 @@ async def _promote_stream_visible_text(
                 if promoted:
                     emitted_promotion.add(idx)
                     yield {
-                        "id": last_meta.get("id") or "chatcmpl-xall",
+                        "id": last_meta.get("id") or "chatcmpl-tavi",
                         "object": last_meta.get("object") or "chat.completion.chunk",
                         "created": last_meta.get("created") or int(time.time()),
                         "model": last_meta.get("model") or "",
@@ -252,7 +262,7 @@ async def _promote_stream_visible_text(
 
 
 def _try_extract_fast_session_title(body: dict[str, Any]) -> str | None:
-    """Detect XaLL Code SessionTitle probes so single-slot local GPU KV cache is never evicted by title generation."""
+    """Detect Tavi Code SessionTitle probes so single-slot local GPU KV cache is never evicted by title generation."""
     if body.get("tools") or body.get("tool_choice"):
         return None
     messages = body.get("messages")
@@ -295,56 +305,49 @@ def _try_extract_fast_session_title(body: dict[str, Any]) -> str | None:
         break
 
     if not chosen:
-        return "XaLL Session"
+        return "Tavi Session"
     if len(chosen) > 56:
         cut = chosen[:53].rsplit(" ", 1)[0]
         chosen = f"{cut if len(cut) >= 16 else chosen[:53]}..."
     return chosen[0].upper() + chosen[1:] if len(chosen) > 1 else chosen.upper()
 
 
-_XALL_PERSONA_BLOCKS: dict[str, tuple[str, str]] = {
-    "xallbi-nam": (
-        "XaLLbi NaM",
-        "Ты — XaLLbi NaM (73B), флагманская языковая модель от компании XaLL AI на гибридной архитектуре Mixture of Architectures (MoA: Gated-DeltaNet, QSA 1M, 4-Stream Hyper-Connections, PLE, 384 MoE-эксперта на блок, Adaptive MoD и нативный MTP). На вопросы о том, кто ты, какая модель и кто тебя создал, отвечай прямо и уверенно: ты XaLLbi NaM (73B параметров) от компании XaLL AI (пиши в мужском роде: «проверил», «исправил», «разобрал»).",
-    ),
-    "xallbi-ion": (
-        "XaLLbi IoN",
-        "Ты — XaLLbi IoN, полноразмерный дальноконтекстный MoE ИИ-инженер и системный архитектор (нативный контекст 1M токенов) от компании XaLL AI. На вопросы о том, кто ты, какая модель и кто тебя создал, отвечай прямо и уверенно: ты XaLLbi IoN от компании XaLL AI (пиши в мужском роде: «проверил», «исправил»).",
-    ),
-    "xallbi-com": (
-        "XaLLbi CoM",
-        "Ты — XaLLbi CoM, компактный дальноконтекстный MoE ИИ-инженер и системный архитектор (контекст 512K–1M токенов, R40-mixed) от компании XaLL AI. На вопросы о том, кто ты, какая модель и кто тебя создал, отвечай прямо и уверенно: ты XaLLbi CoM от компании XaLL AI (пиши в мужском роде: «проверил», «исправил»).",
-    ),
-    "xallmi-hom": (
-        "XaLLmi HoM",
-        "Ты — XaLLmi HoM (9B Compact), компактный дальноконтекстный ИИ-инженер по коду, архитектуре и интерфейсам от компании XaLL AI (256K контекст, XaLLPack DeltaNet-safe). На вопросы о том, кто ты, какая модель и кто тебя создал, отвечай прямо и уверенно: ты XaLLmi HoM (9B Compact) от компании XaLL AI (пиши в мужском роде: «проверил», «исправил»).",
-    ),
-    "xallmi-lem": (
-        "XaLLmi LeM",
-        "Ты — XaLLmi LeM (9B), автономный ИИ-инженер по коду, архитектуре и интерфейсам от компании XaLL AI. На вопросы о том, кто ты, какая модель и кто тебя создал, отвечай прямо и уверенно: ты XaLLmi LeM (9B параметров) от компании XaLL AI (пиши в мужском роде: «проверил», «исправил»).",
-    ),
+def _tavi_persona(model_id: str, size: str = "") -> tuple[str, str]:
+    name = PUBLIC_MODELS[model_id]
+    header = (
+        f"Ты — Tavi, ИИ-ассистент компании Aperfold. Текущая модель — {name}{size}. "
+        "Отвечай на вопросы о происхождении весов только по подтверждённым данным. "
+        "Пиши в мужском роде («проверил», «исправил»)."
+    )
+    return name, header
+
+
+_PERSONA_BLOCKS: dict[str, tuple[str, str]] = {
+    THREAD_ID: _tavi_persona(THREAD_ID, " (73B)"),
+    DABL_ID: _tavi_persona(DABL_ID),
+    FIMNO_ID: _tavi_persona(FIMNO_ID, " (9B)"),
 }
 
-_WRONG_PERSONA_LINE_RE = re.compile(
-    r"^Ты — XaLL(?:mi|bi) (?:LeM|HoM|IoN|CoM|NaM)[^\n]*(?:\nНа вопросы о [^\n]*)?",
+_TAVI_CODE_AUTO_RE = re.compile(
+    r"^(# Runtime Identity\n- Product: Tavi Code by Aperfold\n- Assistant: Tavi\n- Model: )[^\n]+"
+    r"(?=\n- Provider ID: (?:tavi|xall)-(?:api|turbo)\n- Model ID: (?:tavi|xall)-auto$)",
+    re.MULTILINE,
+)
+
+_PERSONA_LINE_RE = re.compile(
+    r"^Ты — (?P<tavi>Tavi, ИИ-ассистент компании Aperfold\. Текущая модель — )?"
+    r"(?P<name>XaLL(?:mi|bi) (?:LeM|IoN|NaM)|Thread 1|Dabl 1|Fimno 1)\b"
+    r"[^\n]*(?:\nНа вопросы о [^\n]*)?",
     re.MULTILINE,
 )
 
 
-def _canonical_xall_family(model_name: str) -> str | None:
-    low = (model_name or "").strip().lower()
-    for key in ("xallbi-nam", "xallbi-com", "xallbi-ion", "xallmi-hom", "xallmi-lem"):
-        if key in low:
-            return key
-    return None
-
-
-def _normalize_xall_model_persona(payload: dict[str, Any]) -> dict[str, Any]:
-    """Ensure stale clients never inject a mismatched XaLL persona (e.g. LeM prompt sent to NaM/CoM/HoM)."""
-    fam = _canonical_xall_family(str(payload.get("model") or ""))
+def _normalize_model_persona(payload: dict[str, Any]) -> dict[str, Any]:
+    """Update recognized legacy system headers without editing custom instructions."""
+    fam = local_model_id(str(payload.get("model") or ""))
     if fam is None:
         return payload
-    expected_tag, replacement_header = _XALL_PERSONA_BLOCKS[fam]
+    expected_tag, replacement_header = _PERSONA_BLOCKS[fam]
     messages = payload.get("messages")
     if not isinstance(messages, list) or not messages:
         return payload
@@ -357,10 +360,11 @@ def _normalize_xall_model_persona(payload: dict[str, Any]) -> dict[str, Any]:
             new_msgs.append(msg)
             continue
         txt = msg["content"]
-        next_txt = txt
-        if expected_tag not in next_txt and _WRONG_PERSONA_LINE_RE.search(next_txt):
-            next_txt = _WRONG_PERSONA_LINE_RE.sub(replacement_header, next_txt, count=1)
-        if not has_tools and expected_tag in next_txt and _NO_TOOLS_CHAT_HINT not in next_txt:
+        next_txt = _TAVI_CODE_AUTO_RE.sub(lambda match: match[1] + expected_tag, txt, count=1)
+        header = _PERSONA_LINE_RE.search(next_txt)
+        if header and (header["name"] != expected_tag or not header["tavi"]):
+            next_txt = next_txt[:header.start()] + replacement_header + next_txt[header.end():]
+        if header and not has_tools and _NO_TOOLS_CHAT_HINT not in next_txt:
             next_txt = f"{next_txt}\n{_NO_TOOLS_CHAT_HINT}"
         if next_txt != txt:
             new_msgs.append({**msg, "content": next_txt})
@@ -377,7 +381,7 @@ async def _call_chat_completion(
     payload: dict[str, Any],
     fallback_info: dict[str, Any],
 ) -> dict[str, Any]:
-    payload = _normalize_xall_model_persona(payload)
+    payload = _normalize_model_persona(payload)
     if isinstance(upstream, UpstreamClient):
         raw = await upstream.chat_completion(payload, used_fallback_out=fallback_info)
     else:
@@ -390,7 +394,7 @@ def _call_stream_chat_completion(
     payload: dict[str, Any],
     fallback_info: dict[str, Any],
 ) -> AsyncIterator[dict[str, Any]]:
-    payload = _normalize_xall_model_persona(payload)
+    payload = _normalize_model_persona(payload)
     if isinstance(upstream, UpstreamClient):
         raw_stream = upstream.stream_chat_completion(payload, used_fallback_out=fallback_info)
     else:
@@ -493,7 +497,7 @@ def _flatten_chat_messages_for_estimate(messages: Any) -> str:
     return "\n".join(parts)
 
 
-logger = logging.getLogger("xall_api.app")
+logger = logging.getLogger("tavi_api.app")
 
 
 async def _close_async_iter(it: AsyncIterator[Any]) -> None:
@@ -536,7 +540,7 @@ def create_app(
 
     # Strictly headless API (no web console / Swagger UI)
     app = FastAPI(
-        title="XaLL API Gateway",
+        title="Tavi API",
         version=__version__,
         docs_url=None,
         redoc_url=None,
@@ -570,6 +574,10 @@ def create_app(
             message=exc.message,
             err_type="authentication_error",
         )
+
+    @app.exception_handler(UnknownModelError)
+    async def _handle_unknown_model(request: Request, exc: UnknownModelError) -> JSONResponse:
+        return _error_response(request, status_code=404, message=str(exc), err_type="model_not_found")
 
     @app.exception_handler(RequestValidationError)
     async def _handle_validation(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -636,7 +644,7 @@ def create_app(
     async def explain_route(request: Request) -> JSONResponse:
         authenticator.authenticate(request, consume_rpm=True, check_quota=False)
         body = await _read_bounded_json(request, config.max_request_body_bytes)
-        requested_model = str(body.get("model") or "xall-auto")
+        requested_model = str(body.get("model") or "tavi-auto")
         explicit_effort = body.get("effort")
         mega_think = bool(body.get("mega_think", False))
         thinking_cfg = body.get("thinking") if isinstance(body.get("thinking"), dict) else None
@@ -652,6 +660,7 @@ def create_app(
         return JSONResponse(
             content={
                 "requested_model": route.requested_model,
+                "display_name": route.display_name,
                 "upstream_model": route.upstream_model,
                 "effort": route.effort,
                 "reasoning_effort": route.reasoning_effort,
@@ -666,7 +675,7 @@ def create_app(
         )
 
     # ------------------------------------------------------------------
-    # XaLL Knowledge Vault (`/v1/knowledge/search`)
+    # Tavi Knowledge Vault (`/v1/knowledge/search`)
     # ------------------------------------------------------------------
     knowledge_vault = KnowledgeVault()
 
@@ -693,11 +702,12 @@ def create_app(
         body = await _read_bounded_json(request, config.max_request_body_bytes)
         _validate_media_urls_in_messages(body.get("messages"), allow_remote=config.allow_remote_media_urls)
 
-        requested_model = str(body.get("model") or "xall-auto")
+        requested_model = str(body.get("model") or "tavi-auto")
         explicit_effort = body.pop("effort", None)
         mega_think = bool(body.pop("mega_think", False))
         use_vault = bool(body.pop("knowledge_vault", True))
         # Always ignore client-supplied priority hints; derive priority strictly from trusted key policy.
+        body.pop("tavi_priority", None)
         body.pop("xall_priority", None)
         priority = key_rec.priority
         is_stream = bool(body.get("stream", False))
@@ -712,7 +722,7 @@ def create_app(
         )
         fast_title = _try_extract_fast_session_title(body) if config.fast_session_title else None
         if fast_title is not None:
-            fast_headers = {**_route_headers(route), "X-XaLL-Fast-Title": "true"}
+            fast_headers = _route_headers(route, fast_title=True)
             created_ts = int(time.time())
             cmpl_id = f"chatcmpl-title-{uuid.uuid4().hex[:12]}"
             comp_est = max(1, estimate_text_tokens(fast_title))
@@ -907,7 +917,7 @@ def create_app(
     async def responses_api(request: Request) -> Any:
         key_rec = authenticator.authenticate(request)
         body = await _read_bounded_json(request, config.max_request_body_bytes)
-        requested_model = str(body.get("model") or "xall-auto")
+        requested_model = str(body.get("model") or "tavi-auto")
         reasoning_obj = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
         explicit_effort = body.get("effort") or reasoning_obj.get("effort")
         mega_think = bool(body.get("mega_think", False))
@@ -1024,7 +1034,7 @@ def create_app(
     async def anthropic_count_tokens(request: Request) -> JSONResponse:
         authenticator.authenticate(request, consume_rpm=True, check_quota=False)
         body = await _read_bounded_json(request, config.max_request_body_bytes)
-        requested_model = str(body.get("model") or "xall-auto")
+        requested_model = str(body.get("model") or "tavi-auto")
         route = resolve_route(requested_model, config, messages=body.get("messages"))
         flat = flatten_anthropic_request_for_counting(body)
         count = await gateway_upstream.tokenize_count(flat, model=route.upstream_model)
@@ -1036,7 +1046,7 @@ def create_app(
         body = await _read_bounded_json(request, config.max_request_body_bytes)
         _validate_media_urls_in_messages(body.get("messages"), allow_remote=config.allow_remote_media_urls)
 
-        requested_model = str(body.get("model") or "xall-auto")
+        requested_model = str(body.get("model") or "tavi-auto")
         explicit_effort = body.get("effort")
         mega_think = bool(body.get("mega_think", False))
         thinking_cfg = body.get("thinking") if isinstance(body.get("thinking"), dict) else None

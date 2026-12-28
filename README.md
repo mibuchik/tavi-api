@@ -1,131 +1,138 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/xall-logo-lockup-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/brand/xall-logo-lockup-light.svg" />
-    <img alt="XaLL AI" src="assets/brand/xall-logo-lockup-dark.svg" width="520" />
-  </picture>
-</p>
+<img src="assets/brand/tavi.svg" width="76" alt="Tavi" />
 
-# XaLL API Gateway (`xall-api`)
+# Tavi API
 
-Headless local-first API gateway for the four-model **XaLL AI** lineup — [`XaLLmi LeM`](https://huggingface.co/Xall-AI/XaLLmi-LeM-9B-GGUF) (9B Full), [`XaLLmi HoM`](https://huggingface.co/Xall-AI/XaLLmi-HoM-9B-GGUF) (9B Compact), [`XaLLbi IoN`](https://huggingface.co/Xall-AI/XaLLbi-IoN-GGUF) (35B-A3B Full MoE), and [`XaLLbi CoM`](https://huggingface.co/Xall-AI/XaLLbi-CoM-GGUF) (35B-A3B Compact MoE) — sitting in front of local `llama-server` routers (`127.0.0.1:11435` and optional secondary MoE router `XALL_API_ION_UPSTREAM_URL`).
+Tavi API is [Aperfold](https://aperfold.vercel.app)’s local gateway for **Thread 1**, **Dabl 1**, and **Fimno 1**. It connects [Tavi Code](https://github.com/mibuchik/tavi-code), [Tavi Desktop](https://github.com/mibuchik/tavi-desktop), and clients that use OpenAI or Anthropic protocols to a local `llama-server`.
 
-## Protocols
+## Install
 
-One port (`127.0.0.1:8787`) serves three API formats:
-
-- **OpenAI Chat Completions** (`POST /v1/chat/completions`, `GET /v1/models`)
-- **OpenAI Responses API** (`POST /v1/responses`)
-- **Anthropic Messages API** (`POST /v1/messages`, `POST /v1/messages/count_tokens`)
-
-The Anthropic translator handles SSE streaming (`thinking`, `text`, `tool_use`, `tool_result`) for Claude Code and strips dynamic `x-anthropic-billing-header` lines from system prompts so `llama-server` keeps its KV prefix cache intact across turns.
-
-Requests can target `xallmi-lem`, `xallmi-hom`, `xallbi-ion`, `xallbi-com`, `xall-auto`, effort suffixes (`#ultra_low` through `#over_ultra`), or Claude model aliases. By default, Haiku aliases route to fast `LeM`, Sonnet aliases route to high-effort `LeM`, and Opus aliases route to high-effort `IoN`.
-
-## Security, queueing, and quotas
-
-- **Fail-closed auth:** Binds to `127.0.0.1:8787` by default and rejects every `/v1/*` route without a valid `xall_sk_...` key (`Authorization: Bearer` or `x-api-key`). Duplicate or conflicting credential headers are rejected. Keys are stored in SQLite (`0600`, created atomically) as SHA-256 hashes only (`hmac.compare_digest`).
-- **Single-GPU fair queue:** Caps active inference slots (`max_concurrent=1`), queues bursts by key policy priority (ignoring client-supplied priority hints), guarantees slot ownership across timeouts/cancellations, closes upstream streams on client disconnect, and returns protocol-matching `429` responses with `Retry-After` when overloaded.
-- **Hardened admission & bounds:** Enforces per-key RPM across all upstream-calling routes (including `/v1/models`, `/v1/status`, and `/v1/messages/count_tokens`), atomic in-flight daily token quota reservations with partial stream accounting, bounded request body size (`8 MiB` default), total SSE stream duration deadlines, redacted upstream error messages with correlation IDs, disabled upstream redirects/proxy env inheritance, and default rejection of remote media URLs (`data:image/*` allowed).
-- **Single-worker design:** RPM windows and in-flight quota reservations live in process memory; always run a single worker process per GPU.
-
-## Install (Linux, Windows, macOS)
-
-Requires Python 3.12+ and a local `llama-server` / `xall-turbo` backend.
-
-### Quick install (`pip` or `uv`)
+Use Python 3.12 or later and Git on Linux, macOS, or Windows. Install the CLI with `uv` or run the pip command inside a virtual environment.
 
 ```bash
-pip install xall-api
-# or
-uv tool install xall-api
+uv tool install git+https://github.com/mibuchik/tavi-api.git
+# Or, in an active virtual environment
+python -m pip install git+https://github.com/mibuchik/tavi-api.git
 ```
 
-### Zero-config CLI launcher (Claude Code, OpenCode, XaLL Code, Aider, Codex)
+Run a local `llama-server` with the models you need. The gateway expects it at `http://127.0.0.1:11435` by default. Model weights and the inference server are installed separately.
+
+## Start the gateway
 
 ```bash
-# Auto-initializes key, starts local gateway if needed, and launches the target CLI:
-xall-api launch claude
-xall-api launch opencode
-xall-api launch xall-code
-xall-api launch aider --model xall-auto-compact
-xall-api launch codex
-
-# Inspect how xall-auto routes a prompt (zero GPU cost):
-xall-api route "Audit race condition in distributed lock"
+tavi-api init
+tavi-api serve
 ```
 
-### From source
+In another terminal, run `tavi-api doctor` to check the gateway, authentication, and upstream connection. On Linux, the [systemd user unit](systemd/tavi-api.service) assumes the CLI is installed in `~/.local/bin`.
+
+You can also launch an installed client directly. The launcher initializes a personal key and starts a local gateway when needed.
 
 ```bash
-git clone https://github.com/mibuchik/xall-api.git
-cd xall-api
-python -m venv .venv
-# Linux/macOS: source .venv/bin/activate
-# Windows PowerShell: .\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-pytest -q
+tavi-api launch tavi
+tavi-api launch tavi --model thread-1
+tavi-api launch tavi --model dabl-1#high -- run "Review this diff"
+tavi-api launch claude
+tavi-api launch opencode
+tavi-api launch aider --model fimno-1
+tavi-api launch codex
 ```
 
-## Quick start
+With `--model`, Tavi Code runs in standalone mode. The launcher sets the provider and model in `TAVI_CONFIG_CONTENT` for that process only. Omit `--model` to use your saved configuration.
+
+## Models and routing
+
+| Model | Request alias | Upstream override |
+| --- | --- | --- |
+| [Thread 1](https://huggingface.co/Aperfold/Thread-1-73B-GGUF) | `thread-1` | `TAVI_API_THREAD_MODEL` |
+| [Dabl 1](https://huggingface.co/Aperfold/Dabl-1-GGUF) | `dabl-1` | `TAVI_API_DABL_MODEL` |
+| [Fimno 1](https://huggingface.co/Aperfold/Fimno-1-9B-GGUF) | `fimno-1` | `TAVI_API_FIMNO_MODEL` |
+| Tavi Auto | `tavi-auto` | Selects Fimno 1 or Dabl 1 |
+
+Tavi Auto uses Fimno 1 for everyday tasks and Dabl 1 for heavier requests. Select Thread 1 explicitly. Haiku and Sonnet aliases select Fimno 1 at different effort levels. Opus aliases select Dabl 1.
+
+A request can use a display name, alias, or existing model ID. Append an effort suffix such as `thread-1#high` to override the default. Inspect a routing decision without running inference.
 
 ```bash
-# Initialize config, 0600 SQLite DB, and a personal local API key
-xall-api init
-
-# Start the gateway (or install systemd/xall-api.service as a user unit)
-xall-api serve
-
-# Verify health, fail-closed 401 auth, and upstream reachability
-xall-api doctor
+tavi-api route "Audit a distributed lock for race conditions"
 ```
 
-Copy [`.env.example`](.env.example) if you prefer overriding `~/.config/xall-api/config.json` through environment variables.
+The model catalog exposes `name` and `display_name` for Tavi models. Clients can keep using the original transport IDs and `owned_by` values. Unknown IDs in reserved local namespaces return HTTP 404. Vendor-qualified IDs pass through unchanged.
 
-## Claude Code
+## Client protocols
+
+The default gateway URL is `http://127.0.0.1:8787`. Send a valid key in `Authorization: Bearer <key>` or `x-api-key` on every `/v1/*` request.
+
+| Protocol | Endpoints |
+| --- | --- |
+| OpenAI Chat Completions | `POST /v1/chat/completions`, `GET /v1/models` |
+| OpenAI Responses | `POST /v1/responses` |
+| Anthropic Messages | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
+
+The Anthropic translator supports streaming thinking, text, and tool calls. It strips dynamic `x-anthropic-billing-header` lines from system prompts so the upstream can reuse its prefix cache.
+
+### Claude Code
 
 ```bash
-# Linux / macOS
-eval "$(xall-api env claude-code)"
+eval "$(tavi-api env claude-code)"
 claude
 ```
 
 ```powershell
-# Windows PowerShell
-xall-api env claude-code --shell powershell | Invoke-Expression
+tavi-api env claude-code --shell powershell | Invoke-Expression
 claude
 ```
 
-## OpenAI SDK and editors
+### OpenAI SDK and editors
 
 ```bash
-# Linux / macOS
-eval "$(xall-api env openai)"
+eval "$(tavi-api env openai)"
 ```
 
 ```powershell
-# Windows PowerShell
-xall-api env openai --shell powershell | Invoke-Expression
+tavi-api env openai --shell powershell | Invoke-Expression
 ```
+
+## Configuration and upgrades
+
+For a fresh installation, `tavi-api init` writes `~/.config/tavi-api/config.json` and a private `personal.key` in the same directory. The SQLite database defaults to `~/.local/share/tavi-api/tavi_api.db`. The gateway respects XDG directories and reuses an existing legacy installation in place when the new paths are absent.
+
+Set environment variables in your shell or service using [`.env.example`](.env.example) as a reference. The `TAVI_API_*` variables take precedence over legacy variables and JSON settings. Use `TAVI_API_UPSTREAM_URL` to change the primary endpoint. Set `TAVI_API_SECONDARY_UPSTREAM_URL` for a separate Thread 1 and Dabl 1 router. Only set model overrides if your backend uses different tags.
 
 ## Keys and logs
 
 ```bash
-xall-api keys create vscode --rpm 60 --daily-tokens 2000000
-xall-api keys list
-xall-api keys revoke vscode
-xall-api init --rotate-key        # revokes previous personal-local key and writes a fresh 0600 key
-xall-api stats --hours 24
-xall-api logs --limit 20
+tavi-api keys create vscode --rpm 60 --daily-tokens 2000000
+tavi-api keys list
+tavi-api keys revoke vscode
+tavi-api init --rotate-key
+tavi-api stats --hours 24
+tavi-api logs --limit 20
 ```
 
-## Network exposure & AGPL §13 notice
+Key rotation revokes the previous personal key. The database stores hashes, and the personal key file is readable only by its owner on POSIX systems. Existing keys continue to work until revoked.
 
-Keep `xall-api` bound to `127.0.0.1:8787` for single-machine use. If you expose it across private devices (for example behind a TLS reverse proxy or Tailscale Serve), configure `XALL_API_ALLOWED_HOSTS`, enforce per-key quotas, and restrict egress from your inference backend.
+## Deployment
+
+- Keep the default loopback binding for local use. For private network access, configure TLS, `TAVI_API_ALLOWED_HOSTS`, per-key quotas, and upstream egress restrictions.
+- Run a single worker per GPU. The gateway tracks request rates and in-flight token reservations in process memory. Queued requests follow key priority. Overload responses include `Retry-After`.
+- The gateway limits request size and stream duration, rejects conflicting credentials, and blocks remote media URLs by default. See the [security policy](SECURITY.md) for deployment guidance and private reporting.
+
+## Development
+
+```bash
+git clone https://github.com/mibuchik/tavi-api.git
+cd tavi-api
+python -m venv .venv
+# Linux or macOS
+source .venv/bin/activate
+# On Windows PowerShell use .\.venv\Scripts\Activate.ps1
+python -m pip install -e ".[dev]"
+ruff check src tests
+pytest -q
+```
 
 ## License
 
-`xall-api` is licensed under the **GNU Affero General Public License v3.0 or later** ([`LICENSE`](LICENSE)).
+Tavi API is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE). If you modify Tavi API and make it accessible over a network, offer those users access to the Corresponding Source for your modified version under section 13.
 
-- **Network deployments (§13):** If you modify `xall-api` and make it accessible to users over a network, you must offer those users access to the Corresponding Source of your modified version under GNU AGPL-3.0.
-- **Model weights & runtime:** Open-weight XaLL AI GGUF models published on [Hugging Face (`Xall-AI`)](https://huggingface.co/Xall-AI) are distributed separately under **Apache License 2.0**; `llama.cpp` / `llama-server` is an independent external runtime under its own license.
+[Aperfold model weights](https://huggingface.co/Aperfold) and the external `llama.cpp` runtime are distributed separately. See each model card and the runtime’s license for their terms.

@@ -8,7 +8,7 @@ from collections import deque
 
 from fastapi import Request
 
-from xall_api.db import GatewayDB, KeyRecord
+from tavi_api.db import GatewayDB, KeyRecord
 
 
 class AuthError(Exception):
@@ -84,7 +84,7 @@ class KeyAuthenticator:
         raw_key = extract_api_key(request)
         if not raw_key:
             raise AuthError(
-                "Missing API key. Provide 'Authorization: Bearer xall_sk_...' or 'x-api-key: xall_sk_...'."
+                "Missing API key. Provide 'Authorization: Bearer tavi_sk_...' or 'x-api-key: tavi_sk_...'."
             )
         record = self.db.verify_key(raw_key)
         if record is None:

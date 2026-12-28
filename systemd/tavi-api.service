@@ -1,0 +1,14 @@
+[Unit]
+Description=Tavi API by Aperfold
+After=network-online.target tavi-turbo.service
+Wants=tavi-turbo.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/tavi-api serve
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

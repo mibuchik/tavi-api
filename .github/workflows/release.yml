@@ -1,4 +1,4 @@
-name: Release
+name: Release Tavi API
 
 on:
   push:
@@ -36,7 +36,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
+          wheels=(dist/tavi_api-*.whl)
           gh release create "$TAG" dist/* \
-            --title "XaLL API Gateway $TAG" \
-            --notes "Cross-platform Python package (Linux, Windows, macOS) under GNU AGPL-3.0-or-later. Install via \`pip install xall-api\` or \`uv tool install xall-api\`." \
+            --title "Tavi API $TAG" \
+            --notes "Install the attached wheel with \`python -m pip install ${wheels[0]##*/}\` in its download folder, then run \`tavi-api init\`. Requires Python 3.12 or later." \
             --latest || gh release upload "$TAG" dist/* --clobber

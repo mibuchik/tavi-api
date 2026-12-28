@@ -1,4 +1,4 @@
-"""Model routing, Claude/OpenAI alias mapping, and XaLL Effort profile resolution."""
+"""Model routing, Claude/OpenAI alias mapping, and Tavi effort profile resolution."""
 
 from __future__ import annotations
 
@@ -6,9 +6,26 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from xall_api.config import GatewayConfig
+from tavi_api.config import GatewayConfig
+from tavi_api.models import (
+    AUTO_IDS,
+    CATALOG_NAMES,
+    DABL_ID,
+    FAST_IDS,
+    FIMNO_ID,
+    PUBLIC_MODELS,
+    THREAD_ID,
+    base_id,
+    is_supported_model,
+    local_model_id,
+)
 
 VALID_EFFORTS = ("ultra_low", "low", "advanced", "high", "mega", "ultra", "over_ultra")
+
+
+class UnknownModelError(ValueError):
+    """Unsupported built-in model ID in the reserved local namespace."""
+
 
 EFFORT_TO_REASONING: dict[str, tuple[str, int | None]] = {
     "ultra_low": ("none", 0),
@@ -103,9 +120,14 @@ class RouteDecision:
     mega_think: bool
     reason: str
 
+    @property
+    def display_name(self) -> str:
+        model_id = local_model_id(self.upstream_model)
+        return PUBLIC_MODELS[model_id] if model_id else self.upstream_model
+
 
 def _parse_model_variant(model_name: str) -> tuple[str, str | None]:
-    raw = (model_name or "xall-auto").strip()
+    raw = (model_name or "tavi-auto").strip()
     if "#" in raw:
         base, variant = raw.split("#", 1)
         norm = variant.strip().lower().replace("-", "_")
@@ -147,49 +169,45 @@ def resolve_route(
     messages: list[dict[str, Any]] | None = None,
     has_tools: bool = False,
 ) -> RouteDecision:
-    """Resolve requested model + effort/thinking knobs into an upstream xall-turbo model."""
+    """Resolve requested model + effort/thinking knobs into an upstream llama-server model."""
     base_raw, hash_variant = _parse_model_variant(requested_model)
     low = base_raw.lower()
+    # Compatibility aliases are bare model names, never vendor-qualified identifiers.
+    alias = low if "/" not in low else ""
+    family = local_model_id(base_raw)
+    if not is_supported_model(base_raw):
+        raise UnknownModelError("Unknown local model. Choose Thread 1, Dabl 1, Fimno 1 or tavi-auto.")
 
     effort = (explicit_effort or hash_variant or "").strip().lower().replace("-", "_")
     if effort not in VALID_EFFORTS:
         effort = ""
 
     # Determine upstream model and default effort by alias or auto-router
-    if low in {"xallmi-lem", "xallmi-lem:latest", "lem", "xall-lem"}:
-        upstream = cfg.lem_model
+    if family == FIMNO_ID:
+        upstream = cfg.fimno_model
         default_effort = "high" if mega_think else "ultra_low"
         reason = "explicit_lem"
-    elif low in {"xallmi-hom", "xallmi-hom:latest", "hom", "xall-hom"}:
-        upstream = cfg.hom_model
-        default_effort = "high" if mega_think else "low"
-        reason = "explicit_hom"
-    elif low in {"xallbi-ion", "xallbi-ion:latest", "ion", "xall-ion"}:
-        upstream = cfg.ion_model
+    elif family == DABL_ID:
+        upstream = cfg.dabl_model
         default_effort = "over_ultra" if mega_think else "high"
         reason = "explicit_ion"
-    elif low in {"xallbi-com", "xallbi-com:latest", "com", "xall-com"}:
-        upstream = cfg.com_model
-        default_effort = "over_ultra" if mega_think else "high"
-        reason = "explicit_com"
-    elif low in {"xallbi-nam", "xallbi-nam:latest", "nam", "xall-nam", "xallbi-nam-73b"}:
-        upstream = cfg.nam_model
+    elif family == THREAD_ID:
+        upstream = cfg.thread_model
         default_effort = "over_ultra" if mega_think else "low"
         reason = "explicit_nam"
-    elif "haiku" in low or "mini" in low or "flash" in low:
-        upstream = cfg.lem_model
+    elif "haiku" in alias or "mini" in alias or "flash" in alias:
+        upstream = cfg.fimno_model
         default_effort = "ultra_low"
         reason = "alias_fast_lem"
-    elif "opus" in low or low.startswith(("o1", "o3")) or "pro" in low:
-        upstream = cfg.ion_model
+    elif "opus" in alias or alias.startswith(("o1", "o3")) or "pro" in alias:
+        upstream = cfg.dabl_model
         default_effort = "over_ultra" if mega_think else "high"
         reason = "alias_heavy_ion"
-    elif "sonnet" in low or "gpt-4" in low or "gpt-5" in low:
-        upstream = cfg.lem_model
+    elif "sonnet" in alias or "gpt-4" in alias or "gpt-5" in alias:
+        upstream = cfg.fimno_model
         default_effort = "high"
         reason = "alias_balanced_lem"
-    elif low in {"xall-auto", "auto", "", "xall-auto-compact", "auto-compact", "xall-fast"}:
-        prefer_compact = cfg.auto_prefer_compact or low in {"xall-auto-compact", "auto-compact", "xall-fast"}
+    elif base_id(low) in AUTO_IDS:
         total_chars, tail = _extract_prompt_stats(messages)
         budget_req = int((thinking_config or {}).get("budget_tokens") or 0)
         is_heavy = (
@@ -204,25 +222,28 @@ def resolve_route(
             and not has_tools
             and budget_req == 0
             and total_chars < 1_500
-            and (low == "xall-fast" or bool(_QUICK_CHAT_HINTS_RE.search(tail)))
+            and (base_id(low) in FAST_IDS or bool(_QUICK_CHAT_HINTS_RE.search(tail)))
         )
         if is_heavy:
-            upstream = cfg.com_model if prefer_compact else cfg.ion_model
+            upstream = cfg.dabl_model
             default_effort = "high"
-            reason = "auto_heavy_com" if prefer_compact else "auto_heavy_ion"
-        elif is_quick_chat or prefer_compact:
-            upstream = cfg.hom_model
-            default_effort = "ultra_low" if total_chars < 2000 and budget_req == 0 and not has_tools else "low"
-            reason = "auto_quick_hom" if is_quick_chat else "auto_compact_hom"
+            reason = "auto_heavy_ion"
+        elif is_quick_chat:
+            upstream = cfg.fimno_model
+            default_effort = "ultra_low"
+            reason = "auto_quick_lem"
         else:
-            upstream = cfg.lem_model
+            upstream = cfg.fimno_model
             default_effort = "high" if (has_tools or total_chars >= 2000 or budget_req > 0) else "ultra_low"
             reason = "auto_tools_lem" if has_tools else "auto_fast_lem"
     else:
-        # Pass-through for any custom GGUF model registered directly in xall-turbo
+        # Pass-through for any custom GGUF model registered directly in llama-server
         upstream = base_raw
         default_effort = "high" if mega_think else "ultra_low"
         reason = "passthrough"
+
+    if not is_supported_model(upstream):
+        raise UnknownModelError("Configured local model is unavailable. Check the gateway model settings.")
 
     chosen_effort = effort or default_effort
     if mega_think and chosen_effort in {"ultra_low", "low", "advanced"}:
@@ -257,27 +278,26 @@ def resolve_route(
 
 
 def build_model_catalog(cfg: GatewayConfig, upstream_ids: list[str] | None = None) -> list[dict[str, Any]]:
-    """Build OpenAI `/v1/models` list exposing XaLL models and standard Claude/auto aliases."""
+    """Advertise the current lineup once, even when both upstreams report their own tags."""
     entries: list[tuple[str, str]] = [
-        ("xallmi-lem", "xall-ai"),
-        ("xallmi-hom", "xall-ai"),
-        ("xallbi-ion", "xall-ai"),
-        ("xallbi-com", "xall-ai"),
-        ("xallbi-nam", "xall-ai"),
-        ("xall-auto", "xall-ai"),
-        ("xall-auto-compact", "xall-ai"),
+        # Keep provider IDs stable for clients that match owned_by against their configuration.
+        *((mid, "xall-ai") for mid in CATALOG_NAMES),
         ("claude-sonnet-4-6", "xall-ai-compat"),
         ("claude-haiku-4-5", "xall-ai-compat"),
         ("claude-opus-4-6", "xall-ai-compat"),
     ]
     seen = {mid for mid, _ in entries}
+    configured = {base_id(mid) for mid in (cfg.fimno_model, cfg.dabl_model, cfg.thread_model)}
     for uid in upstream_ids or []:
-        if uid not in seen:
-            entries.append((uid, "xall-turbo"))
-            seen.add(uid)
+        base = base_id(uid)
+        if uid in seen or base in configured or base in AUTO_IDS or local_model_id(uid) or not is_supported_model(uid):
+            continue
+        entries.append((uid, "xall-turbo"))
+        seen.add(uid)
     return [
         {
             "id": mid,
+            **({"name": CATALOG_NAMES[mid], "display_name": CATALOG_NAMES[mid]} if mid in CATALOG_NAMES else {}),
             "object": "model",
             "created": 1763500000,
             "owned_by": owner,

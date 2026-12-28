@@ -18,11 +18,11 @@ We aim to acknowledge reports within 72 hours and publish a fix before public di
 
 ## Deployment Security Baseline
 
-`xall-api` is designed as a **local-first** gateway with fail-closed defaults:
+Tavi API is designed as a **local-first** gateway with fail-closed defaults:
 
-- Binds to `127.0.0.1:8787` by default; do not bind to `0.0.0.0` without TLS termination, firewalling, and `XALL_API_ALLOWED_HOSTS`.
-- Requires a valid `xall_sk_...` API key on every `/v1/*` route (SHA-256 hashed in `0600` SQLite).
-- Rejects remote media URLs (`http://`, `https://`) by default (`XALL_API_ALLOW_REMOTE_MEDIA=false`) to prevent backend SSRF.
+- Binds to `127.0.0.1:8787` by default; do not bind to `0.0.0.0` without TLS termination, firewalling, and `TAVI_API_ALLOWED_HOSTS`.
+- Requires a valid `tavi_sk_...` API key on every `/v1/*` route (SHA-256 hashed in `0600` SQLite).
+- Rejects remote media URLs (`http://`, `https://`) by default (`TAVI_API_ALLOW_REMOTE_MEDIA=false`) to prevent backend SSRF.
 - Disables HTTP redirects and ambient proxy env vars on upstream `httpx` calls.
 - Enforces single-GPU concurrency, bounded request bodies, stream duration deadlines, per-key RPM on all upstream-calling routes, and atomic in-flight token quota reservations.
 - Single-process note: RPM and in-flight quota reservation counters are held in process memory; run a single uvicorn worker (`--workers 1`) per GPU.

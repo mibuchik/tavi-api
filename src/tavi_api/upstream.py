@@ -1,4 +1,4 @@
-"""Async upstream client for xall-turbo (llama-server) with SSE streaming & token counting."""
+"""Async upstream client for llama-server with SSE streaming & token counting."""
 
 from __future__ import annotations
 
@@ -14,9 +14,10 @@ from urllib.parse import urlparse
 
 import httpx
 
-from xall_api.config import GatewayConfig
+from tavi_api.config import GatewayConfig
+from tavi_api.models import DABL_ID, THREAD_ID, is_supported_model, local_model_id
 
-logger = logging.getLogger("xall_api.upstream")
+logger = logging.getLogger("tavi_api.upstream")
 _MAX_ERROR_READ_BYTES = 4096
 _LOCAL_ONLY_PAYLOAD_KEYS = frozenset(
     {"chat_template_kwargs", "thinking_budget_tokens", "reasoning_budget_message"}
@@ -42,6 +43,14 @@ def is_valid_fallback_url(raw_url: str) -> bool:
     except ValueError:
         pass
     return True
+
+
+def has_active_fallback(cfg: GatewayConfig) -> bool:
+    return bool(
+        cfg.fallback_model.strip()
+        and is_valid_fallback_url(cfg.fallback_url)
+        and is_supported_model(cfg.fallback_model)
+    )
 
 
 def _sanitize_fallback_payload(payload: dict[str, Any], fallback_model: str) -> dict[str, Any]:
@@ -78,7 +87,7 @@ async def _read_bounded_bytes(resp: httpx.Response, max_bytes: int = _MAX_ERROR_
 
 
 class UpstreamClient:
-    """HTTPX async client talking to local xall-turbo/xall-ion routers and optional Ollama VRAM guard."""
+    """HTTPX async client talking to local llama-server routers and optional Ollama VRAM guard."""
 
     def __init__(self, cfg: GatewayConfig, client: httpx.AsyncClient | None = None) -> None:
         self.cfg = cfg
@@ -110,10 +119,10 @@ class UpstreamClient:
 
     async def list_upstream_models(self) -> list[str]:
         urls = [self.cfg.upstream_url.rstrip("/")]
-        if self.cfg.ion_upstream_url:
-            ion_url = self.cfg.ion_upstream_url.rstrip("/")
-            if ion_url not in urls:
-                urls.append(ion_url)
+        if self.cfg.secondary_upstream_url:
+            secondary_url = self.cfg.secondary_upstream_url.rstrip("/")
+            if secondary_url not in urls:
+                urls.append(secondary_url)
         seen: set[str] = set()
         out: list[str] = []
         for url in urls:
@@ -153,10 +162,10 @@ class UpstreamClient:
 
     async def ensure_peer_upstream_idle(self, target_url: str) -> None:
         """Unload any active/sleeping model on the peer llama-server router and wait for VRAM release."""
-        if not self.cfg.exclusive_vram_guard or not self.cfg.ion_upstream_url:
+        if not self.cfg.exclusive_vram_guard or not self.cfg.secondary_upstream_url:
             return
         primary = self.cfg.upstream_url.rstrip("/")
-        secondary = self.cfg.ion_upstream_url.rstrip("/")
+        secondary = self.cfg.secondary_upstream_url.rstrip("/")
         if primary == secondary:
             return
         peer_url = secondary if target_url.rstrip("/") == primary else primary
@@ -195,23 +204,15 @@ class UpstreamClient:
             return
 
     def _model_upstream_url(self, model: str | None) -> str:
-        if model and self.cfg.ion_upstream_url:
+        if model and self.cfg.secondary_upstream_url:
             low = model.strip().lower()
-            ion_models = {
-                self.cfg.ion_model.strip().lower(),
-                self.cfg.com_model.strip().lower(),
-                self.cfg.nam_model.strip().lower(),
-                "xallbi-ion",
-                "xallbi-com",
-                "xallbi-nam",
-                "xallbi-nam-73b",
-            }
-            if low in ion_models:
-                return self.cfg.ion_upstream_url.rstrip("/")
+            secondary_models = {self.cfg.dabl_model.strip().lower(), self.cfg.thread_model.strip().lower()}
+            if low in secondary_models or local_model_id(model) in {DABL_ID, THREAD_ID}:
+                return self.cfg.secondary_upstream_url.rstrip("/")
         return self.cfg.upstream_url.rstrip("/")
 
     async def tokenize_count(self, text: str, model: str | None = None) -> int:
-        """Count tokens via xall-turbo /tokenize when available, else fast calibrated estimate."""
+        """Count tokens via llama-server /tokenize when available, else fast calibrated estimate."""
         if not text:
             return 0
         try:
@@ -230,11 +231,7 @@ class UpstreamClient:
         return estimate_text_tokens(text)
 
     def fallback_configured(self) -> bool:
-        return bool(
-            self.cfg.fallback_url
-            and self.cfg.fallback_model
-            and is_valid_fallback_url(self.cfg.fallback_url)
-        )
+        return has_active_fallback(self.cfg)
 
     def _fallback_endpoint(self) -> str:
         base = self.cfg.fallback_url.rstrip("/")

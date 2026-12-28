@@ -1,4 +1,4 @@
-"""Anthropic Messages API <-> OpenAI/xall-turbo translator with full Claude Code support.
+"""Anthropic Messages API <-> OpenAI-compatible translator with full Claude Code support.
 
 Handles:
 - Stripping dynamic `x-anthropic-billing-header` lines so llama-server KV cache stays hot
@@ -17,8 +17,8 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
-from xall_api.router import RouteDecision, clamp_thinking_budget
-from xall_api.upstream import estimate_text_tokens
+from tavi_api.router import RouteDecision, clamp_thinking_budget
+from tavi_api.upstream import estimate_text_tokens
 
 _BILLING_HEADER_RE = re.compile(r"^\s*x-anthropic-billing-header\s*:.*$", re.IGNORECASE | re.MULTILINE)
 _THINK_TAG_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
@@ -144,7 +144,7 @@ def _convert_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str
 
 
 def anthropic_to_openai_request(body: dict[str, Any], route: RouteDecision) -> dict[str, Any]:
-    """Translate Anthropic `/v1/messages` request payload to OpenAI/xall-turbo `/v1/chat/completions`."""
+    """Translate Anthropic `/v1/messages` request payload to OpenAI-compatible `/v1/chat/completions`."""
     oa_messages: list[dict[str, Any]] = []
     sys_text = _convert_system_blocks(body.get("system"))
     if sys_text:
@@ -413,7 +413,7 @@ async def stream_openai_to_anthropic(
             finish_reason = str(c0["finish_reason"])
         delta = c0.get("delta") or {}
 
-        # 1. Explicit reasoning_content delta (xall-turbo deepseek reasoning-format)
+        # 1. Explicit reasoning_content delta (llama-server deepseek reasoning-format)
         rc = delta.get("reasoning_content")
         if isinstance(rc, str) and rc:
             est_output_chars += len(rc)
