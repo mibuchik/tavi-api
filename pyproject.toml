@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tavi-api"
-version = "0.4.1"
+version = "0.4.2"
 description = "Tavi API by Aperfold connects Thread 1, Dabl 1 and Fimno 1 to OpenAI Chat, Responses and Anthropic Messages clients."
 readme = "README.md"
 license = "AGPL-3.0-or-later"

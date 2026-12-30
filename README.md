@@ -14,7 +14,9 @@ uv tool install git+https://github.com/mibuchik/tavi-api.git
 python -m pip install git+https://github.com/mibuchik/tavi-api.git
 ```
 
-Run a local `llama-server` with the models you need. The gateway expects it at `http://127.0.0.1:11435` by default. Model weights and the inference server are installed separately.
+This guide targets the 0.4.2 source tree and later. Packages through 0.4.1 expose the older `xall-api` command. The current package provides `tavi-api` and keeps the old command as an alias for existing scripts. Check the installed entry point with `tavi-api --help`.
+
+Run a local `llama-server` with the models you need. Use `--host 127.0.0.1 --port 11435` to match the default upstream URL `http://127.0.0.1:11435`. If the engine uses a different port, set `TAVI_API_UPSTREAM_URL` to that server's base URL before starting the gateway. Model weights and the inference server are installed separately.
 
 ## Start the gateway
 
@@ -58,6 +60,22 @@ tavi-api route "Audit a distributed lock for race conditions"
 
 The model catalog exposes `name` and `display_name` for Tavi models. Clients can keep using the original transport IDs and `owned_by` values. Unknown IDs in reserved local namespaces return HTTP 404. Vendor-qualified IDs pass through unchanged.
 
+### Reasoning budgets
+
+The gateway maps each effort profile to an upstream effort and a target reasoning token budget. The model template only needs to switch thinking on or off. The inference server must support `thinking_budget_tokens` to enforce these targets.
+
+| Profile | Upstream effort | Target tokens |
+| --- | --- | ---: |
+| `ultra_low` | `none` | 0 |
+| `low` | `low` | 512 |
+| `advanced` | `low` | 1,536 |
+| `high` | `high` | 3,072 |
+| `mega` | `high` | 4,096 |
+| `ultra` | `xhigh` | 6,144 |
+| `over_ultra` | `xhigh` | 8,192 |
+
+For direct model requests without an explicit profile, Thread 1 defaults to `low`, Dabl 1 to `high`, and Fimno 1 to `ultra_low`. With `mega_think: true`, those defaults become `over_ultra`, `over_ultra` and `high`, respectively. The `mega` profile and the `mega_think` flag are separate settings. The gateway reduces budgets for short output limits to leave space for a final answer. These are generation settings and do not imply measured quality gains.
+
 ## Client protocols
 
 The default gateway URL is `http://127.0.0.1:8787`. Send a valid key in `Authorization: Bearer <key>` or `x-api-key` on every `/v1/*` request.
@@ -69,6 +87,16 @@ The default gateway URL is `http://127.0.0.1:8787`. Send a valid key in `Authori
 | Anthropic Messages | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
 
 The Anthropic translator supports streaming thinking, text, and tool calls. It strips dynamic `x-anthropic-billing-header` lines from system prompts so the upstream can reuse its prefix cache.
+
+### Responses tool loop
+
+`POST /v1/responses` implements a stateless subset of the [Responses protocol](https://developers.openai.com/api/docs/guides/function-calling/). It supports assistant text, function definitions, named tool choice, parallel calls and text results. The gateway forwards `strict` and `parallel_tool_calls` to the upstream. Schema enforcement depends on that server.
+
+1. Send the conversation in `input` and function definitions in `tools`. For streaming, collect argument deltas by `output_index` and use the final response in `response.completed`.
+2. Validate completed calls and run approved functions in your application. Append the entire `response.output` array to the conversation.
+3. Append a `function_call_output` for each call, using its `call_id` and the tool's text output. Send the updated conversation and tool definitions back to the endpoint.
+
+The gateway rejects hosted tools, `previous_response_id`, `conversation` and unmatched tool results. Keep the history in your client. A token limit or content filter yields `incomplete` with a reason. A stream that ends without a finish reason yields `response.failed`. Never execute arguments from incomplete or failed output.
 
 ### Claude Code
 

@@ -36,10 +36,10 @@ from tavi_api.translators.anthropic import (
     stream_openai_to_anthropic,
 )
 from tavi_api.translators.responses import (
+    ResponsesStream,
     chat_to_responses_object,
     is_safe_media_url,
     responses_to_chat_request,
-    stream_chat_to_responses,
 )
 from tavi_api.upstream import UpstreamClient, UpstreamError, estimate_text_tokens
 from tavi_api.vault import KnowledgeVault
@@ -924,9 +924,12 @@ def create_app(
         is_stream = bool(body.get("stream", False))
 
         raw_input = body.get("input")
-        probe_msgs = [{"role": "user", "content": raw_input}] if isinstance(raw_input, str) else (
-            raw_input if isinstance(raw_input, list) else None
-        )
+        if isinstance(raw_input, str):
+            probe_msgs = [{"role": "user", "content": raw_input}]
+        elif isinstance(raw_input, list) and all(isinstance(i, (str, dict)) for i in raw_input):
+            probe_msgs = [{"role": "user", "content": i} if isinstance(i, str) else i for i in raw_input]
+        else:
+            raise RequestValidationError("Expected input text or a list of input items", status_code=400)
         route = resolve_route(
             requested_model,
             config,
@@ -989,21 +992,17 @@ def create_app(
             usage_out: dict[str, int] = {"prompt_tokens": prompt_tok_est, "completion_tokens": 0}
             status_code = 200
             stream_iter = _call_stream_chat_completion(gateway_upstream, upstream_payload, fallback_info)
+            stream = ResponsesStream(requested_model, config.max_response_text_bytes)
             try:
                 async with asyncio.timeout(config.max_stream_duration_s):
-                    async for ev in stream_chat_to_responses(
-                        stream_iter,
-                        requested_model=requested_model,
-                        usage_out=usage_out,
-                        max_text_bytes=config.max_response_text_bytes,
-                    ):
+                    async for ev in stream.events(stream_iter, usage_out):
                         yield ev
-            except TimeoutError:
-                status_code = 504
-                yield f"event: error\ndata: {json.dumps({'type': 'error', 'message': 'Stream exceeded maximum duration.'})}\n\n"
-            except UpstreamError as exc:
-                status_code = exc.status_code
-                yield f"event: error\ndata: {json.dumps({'type': 'error', 'message': exc.message})}\n\n"
+                if stream.response["status"] == "failed":
+                    status_code = 502
+            except (TimeoutError, UpstreamError) as exc:
+                status_code = 504 if isinstance(exc, TimeoutError) else exc.status_code
+                for ev in stream.finish(None, usage_out):
+                    yield ev
             finally:
                 await _close_async_iter(stream_iter)
                 lease.release()
