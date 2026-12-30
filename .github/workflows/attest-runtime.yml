@@ -1,0 +1,46 @@
+name: Attest Thread runtime manifest
+on:
+  push:
+    branches: [main]
+    paths:
+      - runtime/RUNTIME.sha256
+      - .github/workflows/attest-runtime.yml
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  attest:
+    if: github.ref == 'refs/heads/main' && github.repository == 'mibuchik/tavi-api'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Verify the reviewed release manifest
+        run: |
+          test ! -L runtime/RUNTIME.sha256
+          echo 'c966cf0a41291a8603a97a3e4adb3101536c6c296d4afafb61f99a48935ea605  runtime/RUNTIME.sha256' | sha256sum --check --strict -
+      - name: Attest the manifest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: runtime/RUNTIME.sha256
+      - name: Check the published attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for delay in 0 5 10 20; do
+            sleep "$delay"
+            if gh attestation verify runtime/RUNTIME.sha256 --repo mibuchik/tavi-api \
+              --signer-workflow mibuchik/tavi-api/.github/workflows/attest-runtime.yml \
+              --source-ref refs/heads/main --source-digest "$GITHUB_SHA"; then
+              exit 0
+            fi
+          done
+          exit 1
